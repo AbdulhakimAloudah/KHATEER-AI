@@ -5,8 +5,18 @@
     "version": "0.1.0",
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
-    "newArchEnabled": true,
+    "newArchEnabled": false,
+    "plugins": [
+      "./plugins/withChinaMavenMirror",
+      [
+        "expo-audio",
+        {
+          "microphonePermission": "يسمح KHATEER AI باستخدام الميكروفون لتسجيل المحادثة وتحويلها إلى نص.",
+          "recordAudioAndroid": true
+        }
+      ]
+    ],
     "ios": { "supportsTablet": true, "bundleIdentifier": "com.khateerai.app" },
-    "android": { "package": "com.khateerai.app" }
+    "android": { "package": "com.khateerai.app", "usesCleartextTraffic": true }
   }
 }

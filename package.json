@@ -5,17 +5,23 @@
   "main": "node_modules/expo/AppEntry.js",
   "scripts": {
     "start": "expo start",
-    "android": "expo start --android",
-    "ios": "expo start --ios",
+    "android": "expo run:android",
+    "ios": "expo run:ios",
+    "api": "node --env-file-if-exists=.env backend/server.mjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@expo-google-fonts/cairo": "^0.4.2",
     "expo": "~58.0.0",
+    "expo-audio": "~58.0.12",
+    "expo-file-system": "~58.0.16",
     "expo-status-bar": "~3.0.0",
+    "expo-system-ui": "~58.0.7",
     "react": "19.3.0",
     "react-native": "0.88.0"
   },
   "devDependencies": {
+    "@resvg/resvg-js": "^2.6.2",
     "@types/react": "~19.2.0",
     "typescript": "~5.9.0"
   }
