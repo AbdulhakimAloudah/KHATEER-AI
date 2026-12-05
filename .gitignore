@@ -1,0 +1,9 @@
+node_modules/
+.expo/
+dist/
+web-build/
+android/.gradle/
+android/local.properties
+*.jks
+*.keystore
+npm-debug.log*
