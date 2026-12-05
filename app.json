@@ -1,0 +1,12 @@
+{
+  "expo": {
+    "name": "KHATEER AI",
+    "slug": "khateer-ai",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "newArchEnabled": true,
+    "ios": { "supportsTablet": true, "bundleIdentifier": "com.khateerai.app" },
+    "android": { "package": "com.khateerai.app" }
+  }
+}
