@@ -10,7 +10,7 @@ React Native and Expo application for KHATEER AI.
 4. Start the local ASR proxy with `npm run api`.
 5. In another terminal, run `npm run android`.
 
-The app records mono, 16 kHz WAV locally, then sends the completed recording to the local proxy. The proxy forwards it to DeepSeek Speech-to-Text, keeping the API key out of the mobile app. DeepSeek's ASR endpoint transcribes complete audio files rather than streaming partial results. The emulator URL in `.env.example` is for local Android development only; production builds need an HTTPS backend URL. Android builds also use an Aliyun Google Maven mirror so required AndroidX packages can be fetched from networks where `dl.google.com` times out.
+The app records mono, 16 kHz WAV locally and sends a new audio segment to the local proxy every 15 seconds, then submits the final segment when recording stops. The proxy forwards each complete segment to DeepSeek Speech-to-Text, keeping the API key out of the mobile app. DeepSeek's ASR endpoint does not stream partial results, so the UI updates as each segment finishes. The emulator URL in `.env.example` is for local Android development only; production builds need an HTTPS backend URL. Android builds also use an Aliyun Google Maven mirror so required AndroidX packages can be fetched from networks where `dl.google.com` times out.
 
 ## Commands
 

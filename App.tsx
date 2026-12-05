@@ -3,7 +3,7 @@ import { requestRecordingPermissionsAsync, useAudioStream } from 'expo-audio';
 import { File } from 'expo-file-system';
 import { Cairo_400Regular, Cairo_600SemiBold, Cairo_700Bold, useFonts } from '@expo-google-fonts/cairo';
 import { Alert, Image } from 'react-native';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { I18nManager, Pressable, StyleSheet, Text, View } from 'react-native';
 
 I18nManager.allowRTL(true);
@@ -19,40 +19,109 @@ const colors = {
   separator: '#615c58',
 };
 
+const asrEndpoint = process.env.EXPO_PUBLIC_ASR_URL ?? 'http://10.0.2.2:3000/asr';
+const recordingChunkSeconds = 15;
+
 export default function App() {
   const [fontsLoaded] = useFonts({ Cairo_400Regular, Cairo_600SemiBold, Cairo_700Bold });
   const { stream } = useAudioStream({ sampleRate: 16000, channels: 1, encoding: 'int16' });
   const [recording, setRecording] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
   const [transcript, setTranscript] = useState('النص المترجم هنا ....');
+  const recordingRef = useRef(false);
+  const chunkTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const rotationRef = useRef<Promise<void> | null>(null);
+  const transcriptionQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const pendingTranscriptionsRef = useRef(0);
 
-  const toggleRecording = async () => {
-    if (recording) {
-      setRecording(false);
-      setTranscribing(true);
-      try {
-        const audio = await stream.stopFileRecordingAsync();
-        stream.stop();
-        const upload = new FormData();
-        upload.append('file', new File(audio.uri), 'khateer-conversation.wav');
-        const endpoint = process.env.EXPO_PUBLIC_ASR_URL ?? 'http://10.0.2.2:3000/asr';
-        const response = await fetch(endpoint, { method: 'POST', body: upload });
-        const result = await response.json() as { text?: string; error?: string };
-        if (!response.ok) throw new Error(result.error ?? 'تعذّر الاتصال بخدمة تحويل الصوت إلى نص.');
-        const recognizedText = result.text?.trim();
-        if (!recognizedText) throw new Error('لم يتضح الكلام في التسجيل. جرّب التحدث بوضوح ثم أعد التسجيل.');
-        setTranscript((current) => current === 'النص المترجم هنا ....' ? recognizedText : `${current}\n${recognizedText}`);
-      } catch (error) {
+  const queueTranscription = (uri: string) => {
+    pendingTranscriptionsRef.current += 1;
+    setTranscribing(true);
+    const transcription = transcriptionQueueRef.current.then(async () => {
+      const upload = new FormData();
+      upload.append('file', new File(uri), 'khateer-conversation.wav');
+      const response = await fetch(asrEndpoint, { method: 'POST', body: upload });
+      const result = await response.json() as { text?: string; error?: string };
+      if (!response.ok) throw new Error(result.error ?? 'تعذّر الاتصال بخدمة تحويل الصوت إلى نص.');
+      const recognizedText = result.text?.trim();
+      if (!recognizedText) throw new Error('لم يتضح الكلام في التسجيل. جرّب التحدث بوضوح ثم أعد التسجيل.');
+      setTranscript((current) => current === 'النص المترجم هنا ....' ? recognizedText : `${current}\n${recognizedText}`);
+    });
+
+    transcriptionQueueRef.current = transcription.then(() => undefined, () => undefined);
+    void transcription.then(
+      () => undefined,
+      (error: unknown) => {
         const message = error instanceof Error && error.message.includes('Network request failed')
           ? 'تعذّر الوصول إلى خادم التحويل. شغّل وسيط DeepSeek وتأكد من إعداد عنوانه.'
           : error instanceof Error ? error.message : 'تعذّر تحويل هذا التسجيل إلى نص.';
         Alert.alert('تعذّر تحويل الصوت إلى نص', message);
+      },
+    ).finally(() => {
+      pendingTranscriptionsRef.current = Math.max(0, pendingTranscriptionsRef.current - 1);
+      setTranscribing(pendingTranscriptionsRef.current > 0);
+    });
+    return transcription;
+  };
+
+  const rotateAudioChunk = () => {
+    if (rotationRef.current) return rotationRef.current;
+
+    const rotation = (async () => {
+      try {
+        const audio = await stream.stopFileRecordingAsync();
+        if (recordingRef.current) {
+          await stream.startFileRecordingAsync({ format: 'wav' });
+        } else {
+          stream.stop();
+        }
+        if (audio.size > 44) void queueTranscription(audio.uri);
+      } catch {
+        recordingRef.current = false;
+        setRecording(false);
+        if (chunkTimerRef.current) clearInterval(chunkTimerRef.current);
+        chunkTimerRef.current = null;
+        stream.stop();
+        Alert.alert('تعذّر حفظ التسجيل', 'أوقف التسجيل وأعد المحاولة.');
+      }
+    })();
+
+    rotationRef.current = rotation.finally(() => {
+      rotationRef.current = null;
+    });
+    return rotationRef.current;
+  };
+
+  const toggleRecording = async () => {
+    if (recording) {
+      recordingRef.current = false;
+      setRecording(false);
+      if (chunkTimerRef.current) clearInterval(chunkTimerRef.current);
+      chunkTimerRef.current = null;
+      try {
+        if (rotationRef.current) await rotationRef.current;
+        if (stream.isStreaming) {
+          const audio = await stream.stopFileRecordingAsync();
+          stream.stop();
+          if (audio.size > 44) void queueTranscription(audio.uri);
+        }
+        await transcriptionQueueRef.current;
+      } catch {
+        stream.stop();
+        Alert.alert('تعذّر إنهاء التسجيل', 'تحقّق من إذن الميكروفون وحاول مرة أخرى.');
       } finally {
-        setTranscribing(false);
+        setTranscribing(pendingTranscriptionsRef.current > 0);
       }
       return;
     }
     try {
+      const healthEndpoint = asrEndpoint.replace(/\/asr(?:\?.*)?$/, '/health');
+      const healthResponse = await fetch(healthEndpoint);
+      const health = await healthResponse.json() as { deepSeekKeyConfigured?: boolean };
+      if (!healthResponse.ok || !health.deepSeekKeyConfigured) {
+        Alert.alert('إعداد مفتاح DeepSeek', 'أضف DEEPSEEK_API_KEY في ملف .env بجانب package.json، ثم أعد تشغيل خادم API.');
+        return;
+      }
       const permission = await requestRecordingPermissionsAsync();
       if (!permission.granted) {
         Alert.alert('إذن الميكروفون مطلوب', 'اسمح لـ KHATEER AI باستخدام الميكروفون لتحويل الكلام إلى نص.');
@@ -60,8 +129,13 @@ export default function App() {
       }
       await stream.start();
       await stream.startFileRecordingAsync({ format: 'wav' });
+      recordingRef.current = true;
       setRecording(true);
+      chunkTimerRef.current = setInterval(() => {
+        if (recordingRef.current && !rotationRef.current) void rotateAudioChunk();
+      }, recordingChunkSeconds * 1000);
     } catch {
+      recordingRef.current = false;
       stream.stop();
       setRecording(false);
       Alert.alert('تعذّر بدء التسجيل', 'تحقّق من إذن الميكروفون ثم حاول مرة أخرى.');
@@ -84,7 +158,7 @@ export default function App() {
       <View style={styles.content}>
         <View style={styles.translationCard}>
           <Text style={styles.body}>{transcribing ? 'جارٍ تحويل التسجيل إلى نص...' : transcript}</Text>
-          <Pressable disabled={transcribing} onPress={toggleRecording} accessibilityRole="button" accessibilityLabel={transcribing ? 'جارٍ تحويل التسجيل' : recording ? 'إيقاف التسجيل والتحويل إلى نص' : 'بدء التسجيل'} style={[styles.mic, recording && styles.micActive]}>
+          <Pressable onPress={toggleRecording} accessibilityRole="button" accessibilityLabel={recording ? 'إيقاف التسجيل والتحويل إلى نص' : transcribing ? 'جارٍ تحويل التسجيل' : 'بدء التسجيل'} style={[styles.mic, recording && styles.micActive]}>
             {recording ? <Text style={styles.micGlyph}>■</Text> : <Image source={require('./assets/equal.png')} style={{ width: 27, height: 27 }} />}
           </Pressable>
         </View>
