@@ -14,9 +14,16 @@
           "microphonePermission": "يسمح KHATEER AI باستخدام الميكروفون لتسجيل المحادثة وتحويلها إلى نص.",
           "recordAudioAndroid": true
         }
-      ]
+      ],
+      "expo-sqlite"
     ],
-    "ios": { "supportsTablet": true, "bundleIdentifier": "com.khateerai.app" },
-    "android": { "package": "com.khateerai.app", "usesCleartextTraffic": true }
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.khateerai.app"
+    },
+    "android": {
+      "package": "com.khateerai.app",
+      "usesCleartextTraffic": true
+    }
   }
 }
