@@ -2,7 +2,7 @@ import { StatusBar } from 'expo-status-bar';
 import { requestRecordingPermissionsAsync, useAudioStream } from 'expo-audio';
 import { File } from 'expo-file-system';
 import { Cairo_400Regular, Cairo_600SemiBold, Cairo_700Bold, useFonts } from '@expo-google-fonts/cairo';
-import { Alert, Image } from 'react-native';
+import { Alert, Image, Share, TextInput } from 'react-native';
 import { useRef, useState } from 'react';
 import { I18nManager, Pressable, StyleSheet, Text, View } from 'react-native';
 
@@ -20,6 +20,7 @@ const colors = {
 };
 
 const asrEndpoint = process.env.EXPO_PUBLIC_ASR_URL ?? 'http://10.0.2.2:3000/asr';
+const assistantEndpoint = asrEndpoint.replace(/\/asr(?:\?.*)?$/, '/assistant');
 const recordingChunkSeconds = 15;
 
 export default function App() {
@@ -27,7 +28,13 @@ export default function App() {
   const { stream } = useAudioStream({ sampleRate: 16000, channels: 1, encoding: 'int16' });
   const [recording, setRecording] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
-  const [transcript, setTranscript] = useState('النص المترجم هنا ....');
+  const [translation, setTranslation] = useState('');
+  const [assistantText, setAssistantText] = useState('');
+  const [questionText, setQuestionText] = useState('');
+  const [assistantBusy, setAssistantBusy] = useState(false);
+  const [assistantHistory, setAssistantHistory] = useState<{ role: 'user' | 'assistant'; content: string }[]>([]);
+  const transcriptRef = useRef('');
+  const translationRef = useRef('');
   const recordingRef = useRef(false);
   const chunkTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const rotationRef = useRef<Promise<void> | null>(null);
@@ -45,7 +52,26 @@ export default function App() {
       if (!response.ok) throw new Error(result.error ?? 'تعذّر الاتصال بخدمة تحويل الصوت إلى نص.');
       const recognizedText = result.text?.trim();
       if (!recognizedText) throw new Error('لم يتضح الكلام في التسجيل. جرّب التحدث بوضوح ثم أعد التسجيل.');
-      setTranscript((current) => current === 'النص المترجم هنا ....' ? recognizedText : `${current}\n${recognizedText}`);
+      const nextTranscript = transcriptRef.current ? `${transcriptRef.current}\n${recognizedText}` : recognizedText;
+      transcriptRef.current = nextTranscript;
+      try {
+        const assistantResponse = await fetch(assistantEndpoint, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ mode: 'interpret', text: recognizedText, transcript: nextTranscript.slice(-8000) }),
+        });
+        const interpretation = await assistantResponse.json() as { translation?: string; explanation?: string; error?: string };
+        if (!assistantResponse.ok) throw new Error(interpretation.error ?? 'تعذّر شرح هذا الجزء.');
+        const translated = interpretation.translation?.trim();
+        if (translated) {
+          const nextTranslation = translationRef.current ? `${translationRef.current}\n${translated}` : translated;
+          translationRef.current = nextTranslation;
+          setTranslation(nextTranslation);
+        }
+        if (interpretation.explanation?.trim()) setAssistantText(interpretation.explanation.trim());
+      } catch (error) {
+        setAssistantText(error instanceof Error ? error.message : 'تعذّر شرح هذا الجزء.');
+      }
     });
 
     transcriptionQueueRef.current = transcription.then(() => undefined, () => undefined);
@@ -142,6 +168,77 @@ export default function App() {
     }
   };
 
+  const askAssistant = async () => {
+    const question = questionText.trim();
+    if (!question) return;
+    if (!transcriptRef.current) {
+      Alert.alert('لا توجد محادثة بعد', 'ابدأ التسجيل أولاً حتى أتمكن من الإجابة من سياق الحديث.');
+      return;
+    }
+    const history = [...assistantHistory, { role: 'user' as const, content: question }];
+    setAssistantHistory(history);
+    setQuestionText('');
+    setAssistantBusy(true);
+    try {
+      const response = await fetch(assistantEndpoint, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ mode: 'question', question, transcript: transcriptRef.current, history }),
+      });
+      const result = await response.json() as { answer?: string; error?: string };
+      if (!response.ok) throw new Error(result.error ?? 'تعذّر إرسال السؤال إلى المساعد.');
+      const answer = result.answer?.trim() ?? '';
+      setAssistantText(answer);
+      setAssistantHistory([...history, { role: 'assistant', content: answer }]);
+    } catch (error) {
+      const message = error instanceof Error && error.message.includes('Network request failed')
+        ? 'تعذّر الوصول إلى المساعد. تأكد أن الكمبيوتر والهاتف على الشبكة نفسها وأن خادم API يعمل.'
+        : error instanceof Error ? error.message : 'تعذّر إرسال السؤال إلى المساعد.';
+      setAssistantText(message);
+      Alert.alert('تعذّر سؤال المساعد', message);
+    } finally {
+      setAssistantBusy(false);
+    }
+  };
+
+  const summarizeConversation = async () => {
+    if (!transcriptRef.current) {
+      Alert.alert('لا توجد محادثة بعد', 'سجّل جزءاً من الحديث أولاً ثم اطلب تلخيصه.');
+      return;
+    }
+    setAssistantBusy(true);
+    try {
+      const response = await fetch(assistantEndpoint, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ mode: 'summary', transcript: transcriptRef.current }),
+      });
+      const result = await response.json() as { answer?: string; error?: string };
+      if (!response.ok) throw new Error(result.error ?? 'تعذّر تلخيص المحادثة.');
+      setAssistantText(result.answer?.trim() ?? 'لم يرجع المساعد ملخصاً.');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'تعذّر تلخيص المحادثة.';
+      setAssistantText(message);
+      Alert.alert('تعذّر تلخيص المحادثة', message);
+    } finally {
+      setAssistantBusy(false);
+    }
+  };
+
+  const shareConversation = async () => {
+    if (!transcriptRef.current) {
+      Alert.alert('لا توجد محادثة بعد', 'سجّل الحديث أولاً قبل مشاركته.');
+      return;
+    }
+    const message = [
+      'KHATEER AI — ملخص المحادثة',
+      `النص الأصلي:\n${transcriptRef.current}`,
+      translationRef.current ? `الترجمة:\n${translationRef.current}` : '',
+      assistantText ? `شرح المساعد:\n${assistantText}` : '',
+    ].filter(Boolean).join('\n\n');
+    await Share.share({ message });
+  };
+
   if (!fontsLoaded) return null;
 
   return (
@@ -157,7 +254,7 @@ export default function App() {
 
       <View style={styles.content}>
         <View style={styles.translationCard}>
-          <Text style={styles.body}>{transcribing ? 'جارٍ تحويل التسجيل إلى نص...' : transcript}</Text>
+          <Text style={styles.body}>{transcribing ? 'جارٍ تحويل التسجيل وترجمته...' : translation || 'الترجمة العربية ستظهر هنا بعد بدء التسجيل.'}</Text>
           <Pressable onPress={toggleRecording} accessibilityRole="button" accessibilityLabel={recording ? 'إيقاف التسجيل والتحويل إلى نص' : transcribing ? 'جارٍ تحويل التسجيل' : 'بدء التسجيل'} style={[styles.mic, recording && styles.micActive]}>
             {recording ? <Text style={styles.micGlyph}>■</Text> : <Image source={require('./assets/equal.png')} style={{ width: 27, height: 27 }} />}
           </Pressable>
@@ -166,18 +263,28 @@ export default function App() {
           <View style={styles.rule} /><Image source={require('./assets/mail.png')} style={{ width: 20, height: 20 }} /><View style={styles.rule} />
         </View>
         <View style={styles.assistantCard}>
-          <Text style={styles.body}>تعليق المساعد هنا ....</Text>
+          <Text style={styles.body}>{assistantBusy ? 'جارٍ تحليل المحادثة...' : assistantText || 'سيشرح المساعد المقصود ويجيب عن أسئلتك حول المحادثة.'}</Text>
         </View>
       </View>
 
       <View style={styles.actions}>
-        <Pressable style={styles.action}><Text style={styles.actionText}>إرسال للإيميل</Text><Image source={require('./assets/summary.png')} style={{ width: 15, height: 15 }} /></Pressable>
-        <Pressable style={styles.action}><Text style={styles.actionText}>أهم النقاط السابقة</Text><Image source={require('./assets/send.png')} style={{ width: 15, height: 15 }} /></Pressable>
+        <Pressable onPress={shareConversation} style={styles.action}><Text style={styles.actionText}>إرسال للإيميل</Text><Image source={require('./assets/summary.png')} style={{ width: 15, height: 15 }} /></Pressable>
+        <Pressable onPress={summarizeConversation} disabled={assistantBusy} style={styles.action}><Text style={styles.actionText}>أهم النقاط السابقة</Text><Image source={require('./assets/send.png')} style={{ width: 15, height: 15 }} /></Pressable>
       </View>
       <View style={styles.composer}>
         <Image source={require('./assets/clip.png')} style={{ width: 23, height: 23 }} />
-        <Text style={styles.placeholder}>اكتب رسالتك هنا…</Text>
-        <Pressable accessibilityRole="button" accessibilityLabel="إرسال الرسالة" style={styles.send}><Image source={require('./assets/microphone.png')} style={{ width: 23, height: 23 }} /></Pressable>
+        <TextInput
+          value={questionText}
+          onChangeText={setQuestionText}
+          onSubmitEditing={askAssistant}
+          editable={!assistantBusy}
+          returnKeyType="send"
+          placeholder="اكتب رسالتك هنا…"
+          placeholderTextColor="#d1cdca"
+          style={styles.placeholder}
+          accessibilityLabel="اسأل المساعد عن المحادثة"
+        />
+        <Pressable onPress={askAssistant} disabled={assistantBusy} accessibilityRole="button" accessibilityLabel="إرسال الرسالة" style={styles.send}><Image source={require('./assets/send.png')} style={{ width: 23, height: 23 }} /></Pressable>
       </View>
     </View>
   );
@@ -203,6 +310,6 @@ const styles = StyleSheet.create({
   action: { flex: 1, height: 38, borderRadius: 12, backgroundColor: '#454241', alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 6 },
   actionText: { color: '#ece5dc', fontSize: 11, fontFamily: 'Cairo_600SemiBold' },
   composer: { height: 60, marginTop: 12, borderRadius: 27, backgroundColor: '#545454', paddingLeft: 16, paddingRight: 8, flexDirection: 'row', alignItems: 'center', gap: 12 },
-  placeholder: { color: '#d1cdca', fontSize: 13, fontFamily: 'Cairo_400Regular', flex: 1, textAlign: 'right' },
+  placeholder: { color: colors.text, fontSize: 13, fontFamily: 'Cairo_400Regular', flex: 1, textAlign: 'right', paddingVertical: 0 },
   send: { height: 44, width: 44, borderRadius: 22, backgroundColor: colors.amber, alignItems: 'center', justifyContent: 'center' },
 });

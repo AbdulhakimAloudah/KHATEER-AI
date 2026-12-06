@@ -15,7 +15,7 @@ React Native and Expo application for KHATEER AI.
 
 The Android APK talks to the ASR proxy running on this PC. Keep the phone and PC on the same Wi-Fi network, set `EXPO_PUBLIC_ASR_URL` to the PC's current local IPv4 address, run `npm run api`, and install `dist/KHATEER-AI-HONOR.apk`. If Windows Firewall prompts when starting the proxy, allow private-network access. Rebuild the APK after changing the PC address.
 
-The app records mono, 16 kHz WAV locally and sends a new audio segment to the local proxy every 15 seconds, then submits the final segment when recording stops. The proxy forwards each complete segment to DeepSeek Speech-to-Text, keeping the API key out of the mobile app. DeepSeek's ASR endpoint does not stream partial results, so the UI updates as each segment finishes. Production builds need an HTTPS backend URL. Android builds also use an Aliyun Google Maven mirror so required AndroidX packages can be fetched from networks where `dl.google.com` times out.
+The app records mono, 16 kHz WAV locally and sends a new audio segment to the local proxy every 15 seconds, then submits the final segment when recording stops. The proxy forwards each segment to DeepSeek Speech-to-Text and the DeepSeek assistant, keeping the API key out of the mobile app. The app displays the Arabic translation and explanation, answers questions from the current transcript, and summarizes it on request. DeepSeek's ASR endpoint does not stream partial results, so the UI updates as each segment finishes. Production builds need an HTTPS backend URL. Android builds also use an Aliyun Google Maven mirror so required AndroidX packages can be fetched from networks where `dl.google.com` times out.
 
 ## Commands
 
