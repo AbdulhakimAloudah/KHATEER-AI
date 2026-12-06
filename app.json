@@ -5,7 +5,6 @@
     "version": "0.1.0",
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
-    "newArchEnabled": false,
     "plugins": [
       "./plugins/withChinaMavenMirror",
       [
@@ -15,15 +14,23 @@
           "recordAudioAndroid": true
         }
       ],
-      "expo-sqlite"
+      "expo-sqlite",
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "usesCleartextTraffic": true,
+            "buildArchs": ["arm64-v8a", "armeabi-v7a"]
+          }
+        }
+      ]
     ],
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.khateerai.app"
     },
     "android": {
-      "package": "com.khateerai.app",
-      "usesCleartextTraffic": true
+      "package": "com.khateerai.app"
     }
   }
 }
