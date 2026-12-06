@@ -141,13 +141,6 @@ export default function App() {
       return;
     }
     try {
-      const healthEndpoint = asrEndpoint.replace(/\/asr(?:\?.*)?$/, '/health');
-      const healthResponse = await fetch(healthEndpoint);
-      const health = await healthResponse.json() as { deepSeekKeyConfigured?: boolean };
-      if (!healthResponse.ok || !health.deepSeekKeyConfigured) {
-        Alert.alert('إعداد مفتاح DeepSeek', 'أضف DEEPSEEK_API_KEY في ملف .env بجانب package.json، ثم أعد تشغيل خادم API.');
-        return;
-      }
       const permission = await requestRecordingPermissionsAsync();
       if (!permission.granted) {
         Alert.alert('إذن الميكروفون مطلوب', 'اسمح لـ KHATEER AI باستخدام الميكروفون لتحويل الكلام إلى نص.');
@@ -160,11 +153,12 @@ export default function App() {
       chunkTimerRef.current = setInterval(() => {
         if (recordingRef.current && !rotationRef.current) void rotateAudioChunk();
       }, recordingChunkSeconds * 1000);
-    } catch {
+    } catch (error) {
       recordingRef.current = false;
       stream.stop();
       setRecording(false);
-      Alert.alert('تعذّر بدء التسجيل', 'تحقّق من إذن الميكروفون ثم حاول مرة أخرى.');
+      const detail = error instanceof Error ? error.message : 'خطأ غير معروف';
+      Alert.alert('تعذّر بدء التسجيل', `تحقّق من إذن الميكروفون وأغلق أي تطبيق يستخدمه، ثم حاول مرة أخرى.\n\nالتفاصيل: ${detail}`);
     }
   };
 

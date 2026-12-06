@@ -2,7 +2,7 @@
   "expo": {
     "name": "KHATEER AI",
     "slug": "khateer-ai",
-    "version": "0.1.1",
+    "version": "0.1.2",
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
     "plugins": [
@@ -31,7 +31,7 @@
     },
     "android": {
       "package": "com.khateerai.app",
-      "versionCode": 2
+      "versionCode": 3
     }
   }
 }
