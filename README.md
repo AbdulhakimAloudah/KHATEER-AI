@@ -7,10 +7,15 @@ React Native and Expo application for KHATEER AI.
 1. Install Node.js 24 or newer and Android Studio/Android SDK.
 2. Run `npm install`.
 3. Copy `.env.example` to `.env` and set `DEEPSEEK_API_KEY`.
-4. Start the local ASR proxy with `npm run api`.
-5. In another terminal, run `npm run android`.
+4. Set `EXPO_PUBLIC_ASR_URL` to a host address reachable by the phone, for example `http://192.168.1.10:3000/asr` when the PC address is `192.168.1.10`.
+5. Start the local ASR proxy with `npm run api`.
+6. In another terminal, run `npm run android`.
 
-The app records mono, 16 kHz WAV locally and sends a new audio segment to the local proxy every 15 seconds, then submits the final segment when recording stops. The proxy forwards each complete segment to DeepSeek Speech-to-Text, keeping the API key out of the mobile app. DeepSeek's ASR endpoint does not stream partial results, so the UI updates as each segment finishes. The emulator URL in `.env.example` is for local Android development only; production builds need an HTTPS backend URL. Android builds also use an Aliyun Google Maven mirror so required AndroidX packages can be fetched from networks where `dl.google.com` times out.
+## Install on a physical Android phone
+
+The Android APK talks to the ASR proxy running on this PC. Keep the phone and PC on the same Wi-Fi network, set `EXPO_PUBLIC_ASR_URL` to the PC's current local IPv4 address, run `npm run api`, and install `dist/KHATEER-AI-HONOR.apk`. If Windows Firewall prompts when starting the proxy, allow private-network access. Rebuild the APK after changing the PC address.
+
+The app records mono, 16 kHz WAV locally and sends a new audio segment to the local proxy every 15 seconds, then submits the final segment when recording stops. The proxy forwards each complete segment to DeepSeek Speech-to-Text, keeping the API key out of the mobile app. DeepSeek's ASR endpoint does not stream partial results, so the UI updates as each segment finishes. Production builds need an HTTPS backend URL. Android builds also use an Aliyun Google Maven mirror so required AndroidX packages can be fetched from networks where `dl.google.com` times out.
 
 ## Commands
 
