@@ -14,6 +14,13 @@
           "recordAudioAndroid": true
         }
       ],
+      [
+        "expo-speech-recognition",
+        {
+          "microphonePermission": "يسمح KHATEER AI باستخدام الميكروفون للتعرف الفوري على الكلام.",
+          "speechRecognitionPermission": "يسمح KHATEER AI باستخدام التعرف على الكلام لتحويل الحديث إلى نص."
+        }
+      ],
       "expo-sqlite",
       [
         "expo-build-properties",

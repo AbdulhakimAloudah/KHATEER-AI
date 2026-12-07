@@ -5,6 +5,7 @@ import { Cairo_400Regular, Cairo_600SemiBold, Cairo_700Bold, useFonts } from '@e
 import { Alert, Image, Share, TextInput } from 'react-native';
 import { useRef, useState } from 'react';
 import { I18nManager, Pressable, StyleSheet, Text, View } from 'react-native';
+import { SpeechRecognitionTestScreen } from './SpeechRecognitionTestScreen';
 
 I18nManager.allowRTL(true);
 I18nManager.forceRTL(false);
@@ -24,6 +25,13 @@ const assistantEndpoint = asrEndpoint.replace(/\/asr(?:\?.*)?$/, '/assistant');
 const recordingChunkSeconds = 15;
 
 export default function App() {
+  if (process.env.EXPO_PUBLIC_SPEECH_TEST === '1') {
+    return <SpeechRecognitionTestScreen />;
+  }
+  return <KhateerApp />;
+}
+
+function KhateerApp() {
   const [fontsLoaded] = useFonts({ Cairo_400Regular, Cairo_600SemiBold, Cairo_700Bold });
   const { stream } = useAudioStream({ sampleRate: 16000, channels: 1, encoding: 'int16' });
   const [recording, setRecording] = useState(false);
