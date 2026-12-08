@@ -1,6 +1,10 @@
 import WebSocket from "npm:ws@8.18.0";
 
 const MODEL = "qwen3-asr-flash-realtime";
+// This account's Model Studio workspace is in Singapore. Workspace-specific
+// endpoints keep the API key and model request in the same region.
+const WORKSPACE_ID = "ws-e1x414tt7osms8wa";
+const DASH_SCOPE_HOST = `${WORKSPACE_ID}.ap-southeast-1.maas.aliyuncs.com`;
 const MAX_CLIENT_EVENT_CHARS = 64_000;
 const ROTATE_AFTER_MS = 110_000;
 
@@ -38,8 +42,14 @@ Deno.serve(async (request) => {
   let resolveSocketClosed!: () => void;
   const socketClosed = new Promise<void>((resolve) => { resolveSocketClosed = resolve; });
   const upstream = new WebSocket(
-    `wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=${MODEL}`,
-    { headers: { Authorization: `Bearer ${apiKey}`, "OpenAI-Beta": "realtime=v1" } },
+    `wss://${DASH_SCOPE_HOST}/api-ws/v1/realtime?model=${MODEL}`,
+    {
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "OpenAI-Beta": "realtime=v1",
+        "X-DashScope-WorkSpace": WORKSPACE_ID,
+      },
+    },
   );
 
   const closeBoth = (code = 1000, reason = "closed") => {
