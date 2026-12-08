@@ -1,11 +1,11 @@
 import { StatusBar } from 'expo-status-bar';
 import { requestRecordingPermissionsAsync, useAudioStream } from 'expo-audio';
-import { File } from 'expo-file-system';
 import { Cairo_400Regular, Cairo_600SemiBold, Cairo_700Bold, useFonts } from '@expo-google-fonts/cairo';
 import { Alert, Image, Share, TextInput } from 'react-native';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { I18nManager, Pressable, StyleSheet, Text, View } from 'react-native';
 import { SpeechRecognitionTestScreen } from './SpeechRecognitionTestScreen';
+import { callAssistant, createAsrSocket, encodeBase64, ensureSupabaseSession } from './lib/cloud';
 
 I18nManager.allowRTL(true);
 I18nManager.forceRTL(false);
@@ -20,9 +20,8 @@ const colors = {
   separator: '#615c58',
 };
 
-const asrEndpoint = process.env.EXPO_PUBLIC_ASR_URL ?? 'http://10.0.2.2:3000/asr';
-const assistantEndpoint = asrEndpoint.replace(/\/asr(?:\?.*)?$/, '/assistant');
-const recordingChunkSeconds = 15;
+const reconnectLimit = 5;
+const sessionRotateDelayMs = 110_000;
 
 export default function App() {
   if (process.env.EXPO_PUBLIC_SPEECH_TEST === '1') {
@@ -33,7 +32,9 @@ export default function App() {
 
 function KhateerApp() {
   const [fontsLoaded] = useFonts({ Cairo_400Regular, Cairo_600SemiBold, Cairo_700Bold });
-  const { stream } = useAudioStream({ sampleRate: 16000, channels: 1, encoding: 'int16' });
+  const [partialText, setPartialText] = useState('');
+  const partialTextRef = useRef('');
+  const [connecting, setConnecting] = useState(false);
   const [recording, setRecording] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
   const [translation, setTranslation] = useState('');
@@ -44,129 +45,243 @@ function KhateerApp() {
   const transcriptRef = useRef('');
   const translationRef = useRef('');
   const recordingRef = useRef(false);
-  const chunkTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const rotationRef = useRef<Promise<void> | null>(null);
-  const transcriptionQueueRef = useRef<Promise<void>>(Promise.resolve());
-  const pendingTranscriptionsRef = useRef(0);
+  const socketRef = useRef<WebSocket | null>(null);
+  const socketReadyRef = useRef(false);
+  const sessionSampleRateRef = useRef(16000);
+  const stoppingRef = useRef(false);
+  const connectingRef = useRef(false);
+  const reconnectCountRef = useRef(0);
+  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const finishSessionRef = useRef<(() => void) | null>(null);
+  const eventSequenceRef = useRef(0);
+  const translationQueueRef = useRef<Promise<void>>(Promise.resolve());
 
-  const queueTranscription = (uri: string) => {
-    pendingTranscriptionsRef.current += 1;
+  const sendAudioBuffer = (buffer: { data: ArrayBuffer; sampleRate: number }) => {
+    const socket = socketRef.current;
+    if (!recordingRef.current || !socketReadyRef.current || socket?.readyState !== WebSocket.OPEN) return;
+    if (buffer.sampleRate !== 8000 && buffer.sampleRate !== 16000) return;
+    if (buffer.sampleRate !== sessionSampleRateRef.current) return;
+    if (socket.bufferedAmount > 1_000_000) return;
+    socket.send(JSON.stringify({
+      type: 'input_audio_buffer.append',
+      event_id: `khateer_${Date.now()}_${eventSequenceRef.current++}`,
+      audio: encodeBase64(buffer.data),
+    }));
+  };
+
+  const { stream } = useAudioStream({
+    sampleRate: 16000,
+    channels: 1,
+    encoding: 'int16',
+    onBuffer: sendAudioBuffer,
+  });
+
+  const processRecognizedText = (recognizedText: string) => {
+    const text = recognizedText.trim();
+    if (!text) return;
+    const nextTranscript = transcriptRef.current ? `${transcriptRef.current}\n${text}` : text;
+    transcriptRef.current = nextTranscript;
     setTranscribing(true);
-    const transcription = transcriptionQueueRef.current.then(async () => {
-      const upload = new FormData();
-      upload.append('file', new File(uri), 'khateer-conversation.wav');
-      const response = await fetch(asrEndpoint, { method: 'POST', body: upload });
-      const result = await response.json() as { text?: string; error?: string };
-      if (!response.ok) throw new Error(result.error ?? 'تعذّر الاتصال بخدمة تحويل الصوت إلى نص.');
-      const recognizedText = result.text?.trim();
-      if (!recognizedText) throw new Error('لم يتضح الكلام في التسجيل. جرّب التحدث بوضوح ثم أعد التسجيل.');
-      const nextTranscript = transcriptRef.current ? `${transcriptRef.current}\n${recognizedText}` : recognizedText;
-      transcriptRef.current = nextTranscript;
-      try {
-        const assistantResponse = await fetch(assistantEndpoint, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ mode: 'interpret', text: recognizedText, transcript: nextTranscript.slice(-8000) }),
-        });
-        const interpretation = await assistantResponse.json() as { translation?: string; explanation?: string; error?: string };
-        if (!assistantResponse.ok) throw new Error(interpretation.error ?? 'تعذّر شرح هذا الجزء.');
-        const translated = interpretation.translation?.trim();
-        if (translated) {
-          const nextTranslation = translationRef.current ? `${translationRef.current}\n${translated}` : translated;
-          translationRef.current = nextTranslation;
-          setTranslation(nextTranslation);
-        }
-        if (interpretation.explanation?.trim()) setAssistantText(interpretation.explanation.trim());
-      } catch (error) {
-        setAssistantText(error instanceof Error ? error.message : 'تعذّر شرح هذا الجزء.');
+    const translationRequest = translationQueueRef.current.then(async () => {
+      const result = await callAssistant<{ translation?: string; explanation?: string }>({
+        mode: 'interpret',
+        text,
+        transcript: nextTranscript.slice(-8000),
+      });
+      const translated = result.translation?.trim();
+      if (translated) {
+        translationRef.current = translationRef.current ? `${translationRef.current}\n${translated}` : translated;
+        setTranslation(translationRef.current);
+      }
+      if (result.explanation?.trim()) setAssistantText(result.explanation.trim());
+      if (partialTextRef.current === text) {
+        partialTextRef.current = '';
+        setPartialText('');
       }
     });
-
-    transcriptionQueueRef.current = transcription.then(() => undefined, () => undefined);
-    void transcription.then(
-      () => undefined,
-      (error: unknown) => {
-        const message = error instanceof Error && error.message.includes('Network request failed')
-          ? 'تعذّر الوصول إلى خادم التحويل. شغّل وسيط DeepSeek وتأكد من إعداد عنوانه.'
-          : error instanceof Error ? error.message : 'تعذّر تحويل هذا التسجيل إلى نص.';
-        Alert.alert('تعذّر تحويل الصوت إلى نص', message);
-      },
-    ).finally(() => {
-      pendingTranscriptionsRef.current = Math.max(0, pendingTranscriptionsRef.current - 1);
-      setTranscribing(pendingTranscriptionsRef.current > 0);
-    });
-    return transcription;
+    translationQueueRef.current = translationRequest.then(() => undefined, () => undefined);
+    void translationRequest.catch((error: unknown) => {
+      setAssistantText(error instanceof Error ? error.message : 'تعذّرت ترجمة هذا الجزء.');
+    }).finally(() => setTranscribing(false));
   };
 
-  const rotateAudioChunk = () => {
-    if (rotationRef.current) return rotationRef.current;
-
-    const rotation = (async () => {
-      try {
-        const audio = await stream.stopFileRecordingAsync();
-        if (recordingRef.current) {
-          await stream.startFileRecordingAsync({ format: 'wav' });
-        } else {
-          stream.stop();
-        }
-        if (audio.size > 44) void queueTranscription(audio.uri);
-      } catch {
-        recordingRef.current = false;
-        setRecording(false);
-        if (chunkTimerRef.current) clearInterval(chunkTimerRef.current);
-        chunkTimerRef.current = null;
-        stream.stop();
-        Alert.alert('تعذّر حفظ التسجيل', 'أوقف التسجيل وأعد المحاولة.');
-      }
-    })();
-
-    rotationRef.current = rotation.finally(() => {
-      rotationRef.current = null;
-    });
-    return rotationRef.current;
-  };
-
-  const toggleRecording = async () => {
-    if (recording) {
-      recordingRef.current = false;
-      setRecording(false);
-      if (chunkTimerRef.current) clearInterval(chunkTimerRef.current);
-      chunkTimerRef.current = null;
-      try {
-        if (rotationRef.current) await rotationRef.current;
-        if (stream.isStreaming) {
-          const audio = await stream.stopFileRecordingAsync();
-          stream.stop();
-          if (audio.size > 44) void queueTranscription(audio.uri);
-        }
-        await transcriptionQueueRef.current;
-      } catch {
-        stream.stop();
-        Alert.alert('تعذّر إنهاء التسجيل', 'تحقّق من إذن الميكروفون وحاول مرة أخرى.');
-      } finally {
-        setTranscribing(pendingTranscriptionsRef.current > 0);
+  const handleRecognitionEvent = (message: Record<string, any>) => {
+    if (message.type === 'conversation.item.input_audio_transcription.text') {
+      const draft = `${message.text ?? ''}${message.stash ?? ''}`.trim();
+      partialTextRef.current = draft;
+      setPartialText(draft);
+      return;
+    }
+    if (message.type === 'conversation.item.input_audio_transcription.completed') {
+      const text = typeof message.transcript === 'string' ? message.transcript.trim() : '';
+      if (text) {
+        partialTextRef.current = text;
+        setPartialText(text);
+        processRecognizedText(text);
       }
       return;
     }
+    if (message.type === 'session.finished') finishSessionRef.current?.();
+    if (message.type === 'khateer.session.rotate') {
+      socketReadyRef.current = false;
+      setAssistantText('جارٍ إعادة الاتصال بخدمة التعرف الصوتي…');
+    }
+    if (message.type === 'error') {
+      const detail = message.error?.message;
+      setAssistantText(typeof detail === 'string' ? detail : 'تعذّر الاتصال بخدمة التعرف الصوتي.');
+    }
+  };
+
+  const connectRecognition = async () => {
+    if (connectingRef.current) return;
+    connectingRef.current = true;
+    try {
+      const session = await ensureSupabaseSession();
+      if (!session?.access_token) throw new Error('تعذّر الحصول على جلسة اتصال آمنة.');
+      const socket = createAsrSocket(session.access_token);
+      socketRef.current = socket;
+      socketReadyRef.current = false;
+
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const timeout = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            reject(new Error('انتهت مهلة الاتصال بخدمة Qwen.'));
+            socket.close();
+          }
+        }, 20_000);
+        socket.onopen = () => {
+          socket.send(JSON.stringify({
+            type: 'session.update',
+            event_id: `khateer_session_${Date.now()}`,
+            session: {
+              modalities: ['text'],
+              input_audio_format: 'pcm',
+              sample_rate: sessionSampleRateRef.current,
+              turn_detection: { type: 'server_vad', threshold: 0.2, silence_duration_ms: 400 },
+            },
+          }));
+        };
+        socket.onmessage = (event) => {
+          let message: Record<string, any>;
+          try { message = JSON.parse(String(event.data)) as Record<string, any>; } catch { return; }
+          handleRecognitionEvent(message);
+          if (message.type === 'session.updated' && !settled) {
+            settled = true;
+            clearTimeout(timeout);
+            resolve();
+          }
+          if (message.type === 'error' && !settled) {
+            settled = true;
+            clearTimeout(timeout);
+            reject(new Error(message.error?.message ?? 'رفضت خدمة Qwen إعداد الجلسة.'));
+          }
+        };
+        socket.onerror = () => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timeout);
+            reject(new Error('تعذّر فتح اتصال التعرف الصوتي عبر الإنترنت.'));
+          }
+        };
+        socket.onclose = () => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timeout);
+            reject(new Error('أُغلق اتصال التعرف الصوتي قبل بدء الجلسة.'));
+          }
+          if (socketRef.current === socket) socketRef.current = null;
+          socketReadyRef.current = false;
+          if (recordingRef.current && !stoppingRef.current) scheduleReconnect();
+        };
+      });
+      if (socketRef.current !== socket || socket.readyState !== WebSocket.OPEN) {
+        throw new Error('انقطع اتصال التعرف الصوتي.');
+      }
+      socketReadyRef.current = true;
+    } finally {
+      connectingRef.current = false;
+    }
+  };
+
+  const scheduleReconnect = () => {
+    if (reconnectTimerRef.current || stoppingRef.current || !recordingRef.current) return;
+    reconnectTimerRef.current = setTimeout(() => {
+      reconnectTimerRef.current = null;
+      void connectRecognition().then(() => {
+        reconnectCountRef.current = 0;
+        if (recordingRef.current) setAssistantText('عاد الاتصال. تابع الحديث.');
+      }).catch((error: unknown) => {
+        reconnectCountRef.current += 1;
+        if (reconnectCountRef.current >= reconnectLimit) {
+          recordingRef.current = false;
+          stoppingRef.current = false;
+          setRecording(false);
+          stream.stop();
+          Alert.alert('انقطع الاتصال', 'تعذّر إعادة الاتصال بخدمة التعرف. تحقّق من الإنترنت ثم ابدأ من جديد.');
+          return;
+        }
+        setAssistantText(error instanceof Error ? error.message : 'جارٍ استعادة الاتصال…');
+        scheduleReconnect();
+      });
+    }, 700);
+  };
+
+  const toggleRecording = async () => {
+    if (recordingRef.current) {
+      if (stoppingRef.current) return;
+      stoppingRef.current = true;
+      recordingRef.current = false;
+      setRecording(false);
+      if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+      stream.stop();
+      const socket = socketRef.current;
+      if (socket?.readyState === WebSocket.OPEN && socketReadyRef.current) {
+        await Promise.race([
+          new Promise<void>((resolve) => {
+            finishSessionRef.current = resolve;
+            socket.send(JSON.stringify({ type: 'session.finish', event_id: `khateer_finish_${Date.now()}` }));
+          }),
+          new Promise<void>((resolve) => setTimeout(resolve, 3500)),
+        ]);
+      }
+      socketRef.current?.close();
+      socketRef.current = null;
+      socketReadyRef.current = false;
+      finishSessionRef.current = null;
+      stoppingRef.current = false;
+      return;
+    }
+
+    if (connectingRef.current) return;
+    setConnecting(true);
     try {
       const permission = await requestRecordingPermissionsAsync();
       if (!permission.granted) {
         Alert.alert('إذن الميكروفون مطلوب', 'اسمح لـ KHATEER AI باستخدام الميكروفون لتحويل الكلام إلى نص.');
         return;
       }
+      await ensureSupabaseSession();
       await stream.start();
-      await stream.startFileRecordingAsync({ format: 'wav' });
+      sessionSampleRateRef.current = stream.sampleRate;
+      if (stream.sampleRate !== 8000 && stream.sampleRate !== 16000) {
+        stream.stop();
+        throw new Error(`معدل تسجيل الجهاز ${stream.sampleRate}Hz غير مدعوم حالياً.`);
+      }
+      await connectRecognition();
       recordingRef.current = true;
       setRecording(true);
-      chunkTimerRef.current = setInterval(() => {
-        if (recordingRef.current && !rotationRef.current) void rotateAudioChunk();
-      }, recordingChunkSeconds * 1000);
     } catch (error) {
       recordingRef.current = false;
       stream.stop();
-      setRecording(false);
-      const detail = error instanceof Error ? error.message : 'خطأ غير معروف';
-      Alert.alert('تعذّر بدء التسجيل', `تحقّق من إذن الميكروفون وأغلق أي تطبيق يستخدمه، ثم حاول مرة أخرى.\n\nالتفاصيل: ${detail}`);
+      socketRef.current?.close();
+      socketRef.current = null;
+      socketReadyRef.current = false;
+      Alert.alert('تعذّر بدء الترجمة الفورية', error instanceof Error ? error.message : 'تحقّق من الإنترنت وحاول مرة أخرى.');
+    } finally {
+      setConnecting(false);
     }
   };
 
@@ -182,20 +297,12 @@ function KhateerApp() {
     setQuestionText('');
     setAssistantBusy(true);
     try {
-      const response = await fetch(assistantEndpoint, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ mode: 'question', question, transcript: transcriptRef.current, history }),
-      });
-      const result = await response.json() as { answer?: string; error?: string };
-      if (!response.ok) throw new Error(result.error ?? 'تعذّر إرسال السؤال إلى المساعد.');
+      const result = await callAssistant<{ answer?: string }>({ mode: 'question', question, transcript: transcriptRef.current, history });
       const answer = result.answer?.trim() ?? '';
       setAssistantText(answer);
       setAssistantHistory([...history, { role: 'assistant', content: answer }]);
     } catch (error) {
-      const message = error instanceof Error && error.message.includes('Network request failed')
-        ? 'تعذّر الوصول إلى المساعد. تأكد أن الكمبيوتر والهاتف على الشبكة نفسها وأن خادم API يعمل.'
-        : error instanceof Error ? error.message : 'تعذّر إرسال السؤال إلى المساعد.';
+      const message = error instanceof Error ? error.message : 'تعذّر إرسال السؤال إلى المساعد.';
       setAssistantText(message);
       Alert.alert('تعذّر سؤال المساعد', message);
     } finally {
@@ -210,13 +317,7 @@ function KhateerApp() {
     }
     setAssistantBusy(true);
     try {
-      const response = await fetch(assistantEndpoint, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ mode: 'summary', transcript: transcriptRef.current }),
-      });
-      const result = await response.json() as { answer?: string; error?: string };
-      if (!response.ok) throw new Error(result.error ?? 'تعذّر تلخيص المحادثة.');
+      const result = await callAssistant<{ answer?: string }>({ mode: 'summary', transcript: transcriptRef.current });
       setAssistantText(result.answer?.trim() ?? 'لم يرجع المساعد ملخصاً.');
     } catch (error) {
       const message = error instanceof Error ? error.message : 'تعذّر تلخيص المحادثة.';
@@ -241,6 +342,13 @@ function KhateerApp() {
     await Share.share({ message });
   };
 
+  useEffect(() => () => {
+    recordingRef.current = false;
+    stream.stop();
+    socketRef.current?.close();
+    if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+  }, [stream]);
+
   if (!fontsLoaded) return null;
 
   return (
@@ -256,8 +364,8 @@ function KhateerApp() {
 
       <View style={styles.content}>
         <View style={styles.translationCard}>
-          <Text style={styles.body}>{transcribing ? 'جارٍ تحويل التسجيل وترجمته...' : translation || 'الترجمة العربية ستظهر هنا بعد بدء التسجيل.'}</Text>
-          <Pressable onPress={toggleRecording} accessibilityRole="button" accessibilityLabel={recording ? 'إيقاف التسجيل والتحويل إلى نص' : transcribing ? 'جارٍ تحويل التسجيل' : 'بدء التسجيل'} style={[styles.mic, recording && styles.micActive]}>
+          <Text style={styles.body}>{partialText || translation || (transcribing ? 'جارٍ ترجمة الكلام…' : recording ? 'جارٍ الاستماع…' : 'الترجمة العربية ستظهر هنا بعد بدء التسجيل.')}</Text>
+          <Pressable onPress={toggleRecording} disabled={connecting} accessibilityRole="button" accessibilityLabel={recording ? 'إيقاف التسجيل والتحويل إلى نص' : connecting ? 'جارٍ الاتصال بخدمة الترجمة' : 'بدء التسجيل'} style={[styles.mic, recording && styles.micActive, connecting && { opacity: 0.7 }]}>
             {recording ? <Text style={styles.micGlyph}>■</Text> : <Image source={require('./assets/equal.png')} style={{ width: 27, height: 27 }} />}
           </Pressable>
         </View>
