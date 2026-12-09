@@ -2,7 +2,7 @@
   "expo": {
     "name": "KHATEER AI",
     "slug": "khateer-ai",
-    "version": "0.2.0",
+    "version": "0.3.0",
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
     "icon": "./assets/khateer-icon.png",
@@ -32,7 +32,7 @@
     },
     "android": {
       "package": "com.khateerai.app",
-      "versionCode": 6,
+      "versionCode": 7,
       "adaptiveIcon": {
         "foregroundImage": "./assets/khateer-icon.png",
         "backgroundColor": "#292a2a"
