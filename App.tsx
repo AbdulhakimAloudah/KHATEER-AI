@@ -1,7 +1,7 @@
 import { StatusBar } from 'expo-status-bar';
 import { Cairo_400Regular, Cairo_600SemiBold, Cairo_700Bold, useFonts } from '@expo-google-fonts/cairo';
 import { ExpoSpeechRecognitionModule, useSpeechRecognitionEvent } from 'expo-speech-recognition';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Children, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator, Alert, Image, KeyboardAvoidingView, Platform, Pressable, ScrollView,
   SafeAreaView, Share, StatusBar as NativeStatusBar, StyleSheet, Text, TextInput, View,
@@ -9,9 +9,12 @@ import {
 import { assistantRequest, ensureSupabaseSession, streamInterpretation } from './lib/cloud';
 import { addAssistant, addMessage, addSegment, createSession, getAssistant, listAssistants, listMessages, listSegments, listSessions, updateSegment, updateSession } from './lib/repository';
 import type { KhateerAssistant, KhateerMessage, KhateerSegment, KhateerSession } from './lib/repository';
+import { useQwenSpeech } from './lib/qwenSpeech';
 
 type Screen = 'home' | 'assistants' | 'history' | 'live' | 'assistant' | 'text' | 'newSession' | 'settings' | 'addAssistant';
 type Language = 'ar-SA' | 'zh-CN';
+type SpeechEngine = 'phone' | 'qwen';
+const speechEngineKey = 'khateer.speechEngine';
 
 const C = { bg: '#323232', card: '#545454', cardAlt: '#484848', pale: '#faf7f2', muted: '#a6a6a6', amber: '#ffbd59', orange: '#ff751f', line: '#615d59', ink: '#302b25', disabled: '#777777' };
 const builtIns: KhateerAssistant[] = [
@@ -29,6 +32,10 @@ const formatDate = (value: string) => new Date(value).toLocaleDateString('en-CA'
 export default function App() {
   const [fontsLoaded] = useFonts({ Cairo_400Regular, Cairo_600SemiBold, Cairo_700Bold });
   const [screen, setScreen] = useState<Screen>('home');
+  const [speechEngine, setSpeechEngine] = useState<SpeechEngine>(() => localStorage.getItem(speechEngineKey) === 'qwen' ? 'qwen' : 'phone');
+  const qwen = useQwenSpeech();
+  const activeEngine = useRef<SpeechEngine | null>(null);
+  const speechScreen = useRef<Screen>('home');
   const [assistants, setAssistants] = useState<KhateerAssistant[]>(builtIns);
   const [sessions, setSessions] = useState<KhateerSession[]>([]);
   const [currentSession, setCurrentSession] = useState<KhateerSession | null>(null);
@@ -59,7 +66,6 @@ export default function App() {
   const sessionRef = useRef<KhateerSession | null>(null);
   const languageRef = useRef<Language>('zh-CN');
   const queueRef = useRef<Promise<void>>(Promise.resolve());
-  const partialRef = useRef('');
   const savedFinalRef = useRef('');
   const currentSegmentsRef = useRef<KhateerSegment[]>([]);
   const currentMessagesRef = useRef<KhateerMessage[]>([]);
@@ -84,7 +90,6 @@ export default function App() {
     const text = value.trim();
     if (!text || text === savedFinalRef.current) return;
     savedFinalRef.current = text;
-    partialRef.current = '';
     setDraft('');
     const localSession = sessionRef.current;
     const nextSegments = [...currentSegmentsRef.current];
@@ -127,35 +132,74 @@ export default function App() {
     void request.finally(() => setBusy(false));
   };
 
-  useSpeechRecognitionEvent('start', () => { setListening(true); setRecognitionStarting(false); setRecognitionError(''); });
+  const displayPartial = (text: string) => {
+    if (speechScreen.current === 'text') setManualText(text);
+    else setDraft(text);
+  };
+  const acceptSpeech = (text: string) => {
+    if (speechScreen.current === 'text') setManualText(text);
+    else persistFinalText(text);
+  };
+  const finishSpeech = (error?: string) => {
+    activeEngine.current = null;
+    setListening(false);
+    setRecognitionStarting(false);
+    setDraft('');
+    if (error) setRecognitionError(error);
+  };
+  useSpeechRecognitionEvent('start', () => {
+    if (activeEngine.current !== 'phone') return;
+    setListening(true); setRecognitionStarting(false); setRecognitionError('');
+  });
   useSpeechRecognitionEvent('result', (event) => {
+    if (activeEngine.current !== 'phone') return;
     const text = event.results[0]?.transcript?.trim() ?? '';
     if (!text) return;
-    if (!event.isFinal) {
-      partialRef.current = text;
-      setDraft(text);
-      return;
-    }
-    const finalText = text === partialRef.current || text.startsWith(partialRef.current) ? text : text;
-    persistFinalText(finalText);
+    if (event.isFinal) acceptSpeech(text);
+    else displayPartial(text);
   });
-  useSpeechRecognitionEvent('end', () => { setListening(false); setRecognitionStarting(false); });
+  useSpeechRecognitionEvent('end', () => {
+    if (activeEngine.current === 'phone') finishSpeech();
+  });
   useSpeechRecognitionEvent('error', (event) => {
-    setListening(false); setRecognitionStarting(false);
-    if (event.error !== 'aborted' && event.error !== 'no-speech') setRecognitionError(`${event.message || event.error}. تأكد من اتصال الإنترنت وخدمة التعرف في الهاتف.`);
+    if (activeEngine.current !== 'phone') return;
+    finishSpeech(event.error === 'aborted' || event.error === 'no-speech' ? undefined : `${event.message || event.error}. تأكد من اتصال الإنترنت وخدمة التعرف في الهاتف.`);
   });
 
+  const stopListening = () => {
+    if (activeEngine.current === 'qwen') qwen.stop();
+    if (activeEngine.current === 'phone') ExpoSpeechRecognitionModule.stop();
+  };
+  const leaveSpeech = (next: Screen) => {
+    if (activeEngine.current === 'phone') ExpoSpeechRecognitionModule.abort();
+    if (activeEngine.current === 'qwen') qwen.cancel();
+    finishSpeech();
+    setRecognitionError('');
+    setScreen(next);
+  };
   const startListening = async (lang = sourceLanguage) => {
     setRecognitionError('');
-    if (listening || recognitionStarting) { ExpoSpeechRecognitionModule.stop(); return; }
+    if (activeEngine.current) { stopListening(); return; }
+    activeEngine.current = speechEngine;
+    speechScreen.current = screen;
+    savedFinalRef.current = '';
     setRecognitionStarting(true);
+    if (speechEngine === 'qwen') {
+      await qwen.start(lang, {
+        onStart: () => { setListening(true); setRecognitionStarting(false); },
+        onPartial: displayPartial,
+        onFinal: acceptSpeech,
+        onEnd: finishSpeech,
+      });
+      return;
+    }
     try {
       const permission = await ExpoSpeechRecognitionModule.requestPermissionsAsync();
+      if (activeEngine.current !== 'phone') return;
       if (!permission.granted) throw new Error('يلزم السماح باستخدام الميكروفون والتعرف على الكلام.');
       ExpoSpeechRecognitionModule.start({ lang, interimResults: true, continuous: true, maxAlternatives: 1, requiresOnDeviceRecognition: false });
     } catch (error) {
-      setRecognitionStarting(false);
-      setRecognitionError(error instanceof Error ? error.message : 'تعذّر تشغيل التعرف الصوتي.');
+      finishSpeech(error instanceof Error ? error.message : 'تعذّر تشغيل التعرف الصوتي.');
     }
   };
 
@@ -232,7 +276,16 @@ export default function App() {
     await Share.share({ message: body });
   };
 
-  const switchTab = (next: Screen) => { setScreen(next); setBackendError(''); };
+  const switchTab = (next: Screen) => {
+    if (next === 'live' && sessionRef.current) {
+      sessionRef.current = null;
+      setCurrentSession(null);
+      currentSegmentsRef.current = [];
+      setSegments([]);
+      setTranslation('');
+    }
+    setScreen(next); setBackendError('');
+  };
   const selectedAssistant = useMemo(() => currentSession ? getAssistant(currentSession.assistant_id, assistants) : assistantChoice, [currentSession, assistants, assistantChoice]);
   if (!fontsLoaded) return <View style={styles.root}><ActivityIndicator color={C.amber} /></View>;
 
@@ -244,10 +297,10 @@ export default function App() {
       {screen === 'assistants' && <AssistantList assistants={assistants} onChoose={openNewSession} onAdd={() => switchTab('addAssistant')} onTab={switchTab} />}
       {screen === 'history' && <HistoryScreen sessions={sessions} onOpen={openSession} onTab={switchTab} />}
       {screen === 'newSession' && <NewSessionScreen assistants={assistants} assistant={assistantChoice} title={sessionTitle} context={sessionContext} source={sourceLanguage} target={targetLanguage} focus={focus} busy={busy} onBack={() => setScreen('assistants')} onAssistant={setAssistantChoice} onTitle={setSessionTitle} onContext={setSessionContext} onSource={setSourceLanguage} onTarget={setTargetLanguage} onFocus={setFocus} onBegin={beginSession} />}
-      {screen === 'live' && <LiveScreen source={sourceLanguage} target={targetLanguage} draft={draft} translation={translation} busy={busy} listening={listening} starting={recognitionStarting} error={recognitionError} onBack={() => setScreen('home')} onPick={setLanguagePicker} onSwap={() => { setSourceLanguage(targetLanguage); setTargetLanguage(sourceLanguage); }} onMic={() => void startListening()} onStop={() => ExpoSpeechRecognitionModule.stop()} />}
-      {screen === 'assistant' && <AssistantConversation session={currentSession} assistant={selectedAssistant} segments={segments} messages={messages} draft={draft} translation={translation} explanation={explanation} question={question} busy={busy} listening={listening} starting={recognitionStarting} error={recognitionError} onBack={() => { ExpoSpeechRecognitionModule.stop(); setListening(false); setScreen('history'); }} onMic={() => void startListening((currentSession?.source_language as Language | undefined) ?? sourceLanguage)} onQuestion={setQuestion} onAsk={() => void askAssistant()} onSummary={() => void summarize()} onShare={() => void shareSession()} />}
-      {screen === 'text' && <TextTranslationScreen source={sourceLanguage} target={targetLanguage} text={manualText} result={manualTranslation} busy={busy} onBack={() => setScreen('home')} onSource={setSourceLanguage} onTarget={setTargetLanguage} onSwap={() => { setSourceLanguage(targetLanguage); setTargetLanguage(sourceLanguage); }} onText={setManualText} onTranslate={() => void translateManual()} onMic={() => void startListening(sourceLanguage)} />}
-      {screen === 'settings' && <SettingsScreen onBack={() => setScreen('home')} onReset={() => Alert.alert('حذف الجلسات', 'لا يوجد خيار حذف تلقائي؛ الجلسات محفوظة في حسابك الخاص.')} />}
+      {screen === 'live' && <LiveScreen source={sourceLanguage} target={targetLanguage} draft={draft} translation={translation} busy={busy} listening={listening} starting={recognitionStarting} error={recognitionError} onBack={() => leaveSpeech('home')} onPick={setLanguagePicker} onSwap={() => { setSourceLanguage(targetLanguage); setTargetLanguage(sourceLanguage); }} onMic={() => void startListening()} onStop={stopListening} />}
+      {screen === 'assistant' && <AssistantConversation session={currentSession} assistant={selectedAssistant} segments={segments} messages={messages} draft={draft} translation={translation} explanation={explanation} question={question} busy={busy} listening={listening} starting={recognitionStarting} error={recognitionError} onBack={() => leaveSpeech('history')} onStop={stopListening} onMic={() => void startListening((currentSession?.source_language as Language | undefined) ?? sourceLanguage)} onQuestion={setQuestion} onAsk={() => void askAssistant()} onSummary={() => void summarize()} onShare={() => void shareSession()} />}
+      {screen === 'text' && <TextTranslationScreen source={sourceLanguage} target={targetLanguage} text={manualText} result={manualTranslation} busy={busy} listening={listening} starting={recognitionStarting} error={recognitionError} onBack={() => leaveSpeech('home')} onSource={setSourceLanguage} onTarget={setTargetLanguage} onSwap={() => { setSourceLanguage(targetLanguage); setTargetLanguage(sourceLanguage); }} onText={setManualText} onTranslate={() => void translateManual()} onMic={() => void startListening(sourceLanguage)} />}
+      {screen === 'settings' && <SettingsScreen engine={speechEngine} onEngineChange={(engine) => { localStorage.setItem(speechEngineKey, engine); setSpeechEngine(engine); }} onBack={() => setScreen('home')} onReset={() => Alert.alert('حذف الجلسات', 'لا يوجد خيار حذف تلقائي؛ الجلسات محفوظة في حسابك الخاص.')} />}
       {screen === 'addAssistant' && <AddAssistantScreen name={newName} description={newDescription} duties={newDuties} skills={newSkills} onBack={() => setScreen('assistants')} onName={setNewName} onDescription={setNewDescription} onDuties={setNewDuties} onSkills={setNewSkills} onSave={() => void saveCustomAssistant()} />}
       {languagePicker && <LanguagePicker value={languagePicker === 'source' ? sourceLanguage : targetLanguage} onClose={() => setLanguagePicker(null)} onChoose={(value) => { languagePicker === 'source' ? setSourceLanguage(value) : setTargetLanguage(value); setLanguagePicker(null); }} />}
     </SafeAreaView>
@@ -268,6 +321,17 @@ function BottomNav({ active, onTab, onLive }: { active: Screen; onTab: (screen: 
 function ScreenFrame({ children, active, onTab, onLive, scroll = true }: { children: React.ReactNode; active: Screen; onTab: (screen: Screen) => void; onLive: () => void; scroll?: boolean }) {
   return <View style={styles.frame}>{scroll ? <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollContent}>{children}</ScrollView> : children}<BottomNav active={active} onTab={onTab} onLive={onLive} /></View>;
 }
+function CardGrid({ children, home = false }: { children: React.ReactNode; home?: boolean }) {
+  const cards = Children.toArray(children);
+  const rows = [];
+  for (let index = 0; index < cards.length; index += 2) {
+    rows.push(<View key={index} style={styles.cardRow}>
+      <View style={styles.cardCell}>{cards[index]}</View>
+      <View style={styles.cardCell}>{cards[index + 1]}</View>
+    </View>);
+  }
+  return <View style={[styles.cardGrid, home && styles.homeGrid]}>{rows}</View>;
+}
 function HomeScreen({ onText, onAssistant, onLive, onAddresses, onImages, onTab }: { onText: () => void; onAssistant: () => void; onLive: () => void; onAddresses: () => void; onImages: () => void; onTab: (screen: Screen) => void }) {
   const cards = [
     { title: 'ترجمة كتابية', desc: 'ترجم أي شيء بسرعة', image: require('./assets/tile-text.png'), onPress: onText, disabled: false },
@@ -275,7 +339,7 @@ function HomeScreen({ onText, onAssistant, onLive, onAddresses, onImages, onTab 
     { title: 'عناوين مفيدة', desc: 'عناوين سياحية وتجارية بالصين', image: require('./assets/tile-addresses.png'), onPress: onAddresses, disabled: false },
     { title: 'ترجمة الصور', desc: 'ستتوفر لاحقاً', image: require('./assets/tile-images.png'), onPress: onImages, disabled: true },
   ];
-  return <ScreenFrame active="home" onTab={onTab} onLive={onLive}><View style={styles.homeHeader}><View style={styles.homeBrand}><BrandMark /><Text style={styles.homeBrandText}>KHATEER AI</Text></View></View><View style={styles.homeGrid}>{cards.map((item) => <Pressable key={item.title} disabled={item.disabled} onPress={item.onPress} style={[styles.featureCard, item.disabled && styles.cardDisabled]}><Text style={styles.featureTitle}>{item.title}</Text><Text style={styles.featureDesc}>{item.desc}</Text><View style={styles.featureIcon}><Image source={item.image} style={styles.tileIllustration} resizeMode="contain" /></View></Pressable>)}</View></ScreenFrame>;
+  return <ScreenFrame active="home" onTab={onTab} onLive={onLive}><View style={styles.homeHeader}><View style={styles.homeBrand}><BrandMark /><Text style={styles.homeBrandText}>KHATEER AI</Text></View></View><CardGrid home>{cards.map((item) => <Pressable key={item.title} disabled={item.disabled} onPress={item.onPress} style={[styles.featureCard, item.disabled && styles.cardDisabled]}><Text style={styles.featureTitle}>{item.title}</Text><Text style={styles.featureDesc}>{item.desc}</Text><View style={styles.featureIcon}><Image source={item.image} style={styles.tileIllustration} resizeMode="contain" /></View></Pressable>)}</CardGrid></ScreenFrame>;
 }
 function AssistantList({ assistants, onChoose, onAdd, onTab }: { assistants: KhateerAssistant[]; onChoose: (assistant: KhateerAssistant) => void; onAdd: () => void; onTab: (screen: Screen) => void }) {
   const business = assistants.find((item) => item.id === 'business') ?? builtIns[1];
@@ -286,19 +350,19 @@ function AssistantList({ assistants, onChoose, onAdd, onTab }: { assistants: Kha
     const avatar = item.id === 'travel' ? require('./assets/assistant-travel.png') : item.id === 'business' ? require('./assets/assistant-business.png') : item.id === 'culture' ? require('./assets/assistant-culture.png') : null;
     return <Pressable key={item.id} onPress={() => onChoose(item)} style={styles.featureCard}><Text style={styles.featureTitle}>{item.name}</Text><Text style={styles.featureDesc}>{item.description}</Text><View style={styles.emojiAvatar}>{avatar ? <Image source={avatar} style={styles.assistantIllustration} resizeMode="contain" /> : <Text style={styles.avatarText}>{item.name.slice(0, 1)}</Text>}</View></Pressable>;
   };
-  return <ScreenFrame active="assistants" onTab={onTab} onLive={() => onChoose(business)}><AppHeader title="المساعدين" /><View style={styles.cardGrid}>{renderAssistant(business)}{renderAssistant(travel)}<Pressable onPress={onAdd} style={[styles.featureCard, styles.addCard]}><Text style={styles.featureTitle}>إضافة مساعد</Text><View style={styles.plusIcon}><View style={styles.plusCircle}><Text style={styles.plusText}>＋</Text></View></View></Pressable>{renderAssistant(culture)}{custom.map((item) => renderAssistant(item))}</View></ScreenFrame>;
+  return <ScreenFrame active="assistants" onTab={onTab} onLive={() => onChoose(business)}><AppHeader title="المساعدين" /><CardGrid>{renderAssistant(business)}{renderAssistant(travel)}<Pressable onPress={onAdd} style={[styles.featureCard, styles.addCard]}><Text style={styles.featureTitle}>إضافة مساعد</Text><View style={styles.plusIcon}><View style={styles.plusCircle}><Text style={styles.plusText}>＋</Text></View></View></Pressable>{renderAssistant(culture)}{custom.map((item) => renderAssistant(item))}</CardGrid></ScreenFrame>;
 }
 function HistoryScreen({ sessions, onOpen, onTab }: { sessions: KhateerSession[]; onOpen: (session: KhateerSession) => void; onTab: (screen: Screen) => void }) {
   return <ScreenFrame active="history" onTab={onTab} onLive={() => onTab('live')}><AppHeader title="السجل" subtitle="جلسات الترجمة مع مساعد" />{sessions.length ? sessions.map((item) => <Pressable key={item.id} onPress={() => onOpen(item)} style={styles.historyRow}><Text style={styles.historyGlyph}>☷</Text><View style={styles.historyAvatar}><Text>{item.assistant_id === 'travel' ? '👩🏻‍💼' : '👨🏻‍💼'}</Text></View><View style={{ flex: 1 }}><Text style={styles.historyTitle}>{item.title}</Text><Text style={styles.historyDate}>{formatDate(item.updated_at)}</Text></View></Pressable>) : <EmptyMessage text="ستظهر جلساتك المحفوظة هنا بعد بدء محادثة مع مساعد." />}</ScreenFrame>;
 }
 function LiveScreen({ source, target, draft, translation, busy, listening, starting, error, onBack, onPick, onSwap, onMic, onStop }: { source: Language; target: Language; draft: string; translation: string; busy: boolean; listening: boolean; starting: boolean; error: string; onBack: () => void; onPick: (key: 'source' | 'target') => void; onSwap: () => void; onMic: () => void; onStop: () => void }) {
-  return <View style={styles.standalone}><AppHeader title="الترجمة المباشرة" onBack={onBack} /><View style={styles.languageRow}><Pressable style={styles.languageButton} onPress={() => onPick('target')}><Text style={styles.languageLabel}>{languageName(target)}⌄</Text></Pressable><Pressable style={styles.swapButton} onPress={onSwap}><Text style={styles.swapGlyph}>←</Text></Pressable><Pressable style={styles.languageButton} onPress={() => onPick('source')}><Text style={styles.languageLabel}>{languageName(source)}⌄</Text></Pressable></View><View style={styles.liveCard}><ScrollView><Text style={styles.liveSource}>{draft || (listening ? 'أستمع إليك…' : 'تحدث ليظهر الكلام هنا…')}</Text>{translation ? <Text style={styles.liveTranslation}>{translation}</Text> : busy ? <Text style={styles.helperText}>جارٍ ترجمة العبارة…</Text> : null}</ScrollView></View><Text style={styles.micHint}>{error || 'اضغط للتحدث'}</Text><Pressable onPress={listening ? onStop : onMic} disabled={starting} style={[styles.micLarge, listening && styles.micListening]}><Text style={styles.micLargeGlyph}>{starting ? '…' : listening ? '■' : '♩'}</Text></Pressable></View>;
+  return <View style={styles.standalone}><AppHeader title="الترجمة المباشرة" onBack={onBack} /><View style={styles.languageRow}><Pressable style={styles.languageButton} onPress={() => onPick('target')} disabled={listening || starting}><Text style={styles.languageLabel}>{languageName(target)}⌄</Text></Pressable><Pressable style={styles.swapButton} onPress={onSwap}><Text style={styles.swapGlyph}>←</Text></Pressable><Pressable style={styles.languageButton} onPress={() => onPick('source')} disabled={listening || starting}><Text style={styles.languageLabel}>{languageName(source)}⌄</Text></Pressable></View><View style={styles.liveCard}><ScrollView><Text style={styles.liveSource}>{draft || (listening ? 'أستمع إليك…' : 'تحدث ليظهر الكلام هنا…')}</Text>{translation ? <Text style={styles.liveTranslation}>{translation}</Text> : busy ? <Text style={styles.helperText}>جارٍ ترجمة العبارة…</Text> : null}</ScrollView></View><Text style={styles.micHint}>{error || 'اضغط للتحدث'}</Text><Pressable onPress={listening ? onStop : onMic} disabled={starting} style={[styles.micLarge, listening && styles.micListening]}><Text style={styles.micLargeGlyph}>{starting ? '…' : listening ? '■' : '♩'}</Text></Pressable></View>;
 }
-function AssistantConversation({ session, assistant, segments, messages, draft, translation, explanation, question, busy, listening, starting, error, onBack, onMic, onQuestion, onAsk, onSummary, onShare }: { session: KhateerSession | null; assistant: KhateerAssistant; segments: KhateerSegment[]; messages: KhateerMessage[]; draft: string; translation: string; explanation: string; question: string; busy: boolean; listening: boolean; starting: boolean; error: string; onBack: () => void; onMic: () => void; onQuestion: (s: string) => void; onAsk: () => void; onSummary: () => void; onShare: () => void }) {
-  return <KeyboardAvoidingView style={styles.standalone} behavior={Platform.OS === 'ios' ? 'padding' : undefined}><AppHeader title="ترجمة مع مساعد" subtitle={session?.title ?? 'جلسة ترجمة جديدة'} onBack={onBack} /><ScrollView style={styles.assistantScroll} contentContainerStyle={styles.assistantScrollInner} keyboardShouldPersistTaps="handled"><View style={styles.chatTranslation}><Text style={styles.sectionLabel}>النص المترجم هنا …</Text><Text style={styles.chatText}>{draft || segments.map((item) => item.source_text).join('\n') || 'ابدأ التحدث لعرض النص هنا.'}</Text>{translation ? <Text style={styles.liveTranslation}>{translation}</Text> : null}<Pressable onPress={listening ? () => ExpoSpeechRecognitionModule.stop() : onMic} style={[styles.micSmall, listening && styles.micListening]}><Text style={styles.micSmallGlyph}>{starting ? '…' : listening ? '■' : '♩'}</Text></Pressable></View><View style={styles.chatAssistant}><Text style={styles.sectionLabel}>تعليق المساعد هنا …</Text><Text style={styles.assistantName}>{assistant.name}</Text><Text style={styles.chatText}>{busy ? 'جارٍ تحليل الكلام وترجمته…' : explanation || 'سيشرح المساعد المقصود ويجيب عن أسئلتك حول المحادثة.'}</Text>{messages.map((item) => <View key={item.id} style={[styles.messageBubble, item.role === 'assistant' && styles.assistantMessage]}><Text style={styles.chatText}>{item.content}</Text></View>)}</View></ScrollView>{error ? <Text style={styles.errorText}>{error}</Text> : null}<View style={styles.actionRow}><Pressable onPress={onShare} style={styles.actionChip}><Text style={styles.actionChipText}>إرسال للمشاركة</Text></Pressable><Pressable onPress={onSummary} disabled={busy || !segments.length} style={styles.actionChip}><Text style={styles.actionChipText}>أهم النقاط السابقة</Text></Pressable></View><View style={styles.composer}><TextInput value={question} onChangeText={onQuestion} onSubmitEditing={onAsk} placeholder="اكتب هنا …" placeholderTextColor={C.muted} style={styles.composerInput} returnKeyType="send" /><Pressable onPress={onAsk} disabled={busy} style={styles.sendCircle}><Text style={styles.sendGlyph}>➤</Text></Pressable></View></KeyboardAvoidingView>;
+function AssistantConversation({ session, assistant, segments, messages, draft, translation, explanation, question, busy, listening, starting, error, onBack, onMic, onStop, onQuestion, onAsk, onSummary, onShare }: { session: KhateerSession | null; assistant: KhateerAssistant; segments: KhateerSegment[]; messages: KhateerMessage[]; draft: string; translation: string; explanation: string; question: string; busy: boolean; listening: boolean; starting: boolean; error: string; onBack: () => void; onMic: () => void; onStop: () => void; onQuestion: (s: string) => void; onAsk: () => void; onSummary: () => void; onShare: () => void }) {
+  return <KeyboardAvoidingView style={styles.standalone} behavior={Platform.OS === 'ios' ? 'padding' : undefined}><AppHeader title="ترجمة مع مساعد" subtitle={session?.title ?? 'جلسة ترجمة جديدة'} onBack={onBack} /><ScrollView style={styles.assistantScroll} contentContainerStyle={styles.assistantScrollInner} keyboardShouldPersistTaps="handled"><View style={styles.chatTranslation}><Text style={styles.sectionLabel}>النص المترجم هنا …</Text><Text style={styles.chatText}>{draft || segments.map((item) => item.source_text).join('\n') || 'ابدأ التحدث لعرض النص هنا.'}</Text>{translation ? <Text style={styles.liveTranslation}>{translation}</Text> : null}<Pressable onPress={listening ? onStop : onMic} disabled={starting} style={[styles.micSmall, listening && styles.micListening]}><Text style={styles.micSmallGlyph}>{starting ? '…' : listening ? '■' : '♩'}</Text></Pressable></View><View style={styles.chatAssistant}><Text style={styles.sectionLabel}>تعليق المساعد هنا …</Text><Text style={styles.assistantName}>{assistant.name}</Text><Text style={styles.chatText}>{busy ? 'جارٍ تحليل الكلام وترجمته…' : explanation || 'سيشرح المساعد المقصود ويجيب عن أسئلتك حول المحادثة.'}</Text>{messages.map((item) => <View key={item.id} style={[styles.messageBubble, item.role === 'assistant' && styles.assistantMessage]}><Text style={styles.chatText}>{item.content}</Text></View>)}</View></ScrollView>{error ? <Text style={styles.errorText}>{error}</Text> : null}<View style={styles.actionRow}><Pressable onPress={onShare} style={styles.actionChip}><Text style={styles.actionChipText}>إرسال للمشاركة</Text></Pressable><Pressable onPress={onSummary} disabled={busy || !segments.length} style={styles.actionChip}><Text style={styles.actionChipText}>أهم النقاط السابقة</Text></Pressable></View><View style={styles.composer}><TextInput value={question} onChangeText={onQuestion} onSubmitEditing={onAsk} placeholder="اكتب هنا …" placeholderTextColor={C.muted} style={styles.composerInput} returnKeyType="send" /><Pressable onPress={onAsk} disabled={busy} style={styles.sendCircle}><Text style={styles.sendGlyph}>➤</Text></Pressable></View></KeyboardAvoidingView>;
 }
-function TextTranslationScreen({ source, target, text, result, busy, onBack, onSource, onTarget, onSwap, onText, onTranslate, onMic }: { source: Language; target: Language; text: string; result: string; busy: boolean; onBack: () => void; onSource: (v: Language) => void; onTarget: (v: Language) => void; onSwap: () => void; onText: (v: string) => void; onTranslate: () => void; onMic: () => void }) {
-  return <View style={styles.standalone}><AppHeader title="ترجمة كتابية" onBack={onBack} /><View style={styles.languageRow}><Pressable style={styles.languageButton} onPress={() => onTarget(target === 'ar-SA' ? 'zh-CN' : 'ar-SA')}><Text style={styles.languageLabel}>{languageName(target)}⌄</Text></Pressable><Pressable style={styles.swapButton} onPress={onSwap}><Text style={styles.swapGlyph}>←</Text></Pressable><Pressable style={styles.languageButton} onPress={() => onSource(source === 'ar-SA' ? 'zh-CN' : 'ar-SA')}><Text style={styles.languageLabel}>{languageName(source)}⌄</Text></Pressable></View><View style={styles.textCard}><TextInput value={text} onChangeText={onText} multiline textAlignVertical="top" placeholder="اكتب هنا …" placeholderTextColor={C.pale} style={styles.textInput} /><Pressable onPress={onMic} style={styles.textMic}><Text style={styles.micSmallGlyph}>♩</Text></Pressable></View>{result ? <ScrollView style={styles.textResult}><Text style={styles.liveTranslation}>{result}</Text></ScrollView> : null}<Pressable onPress={onTranslate} disabled={busy || !text.trim()} style={styles.primaryButton}><Text style={styles.primaryText}>{busy ? 'جارٍ الترجمة…' : 'ترجم'}</Text></Pressable></View>;
+function TextTranslationScreen({ source, target, text, result, busy, listening, starting, error, onBack, onSource, onTarget, onSwap, onText, onTranslate, onMic }: { source: Language; target: Language; text: string; result: string; busy: boolean; listening: boolean; starting: boolean; error: string; onBack: () => void; onSource: (v: Language) => void; onTarget: (v: Language) => void; onSwap: () => void; onText: (v: string) => void; onTranslate: () => void; onMic: () => void }) {
+  return <View style={styles.standalone}><AppHeader title="ترجمة كتابية" onBack={onBack} /><View style={styles.languageRow}><Pressable style={styles.languageButton} onPress={() => onTarget(target === 'ar-SA' ? 'zh-CN' : 'ar-SA')}><Text style={styles.languageLabel}>{languageName(target)}⌄</Text></Pressable><Pressable style={styles.swapButton} onPress={onSwap}><Text style={styles.swapGlyph}>←</Text></Pressable><Pressable style={styles.languageButton} onPress={() => onSource(source === 'ar-SA' ? 'zh-CN' : 'ar-SA')}><Text style={styles.languageLabel}>{languageName(source)}⌄</Text></Pressable></View><View style={styles.textCard}><TextInput value={text} onChangeText={onText} multiline textAlignVertical="top" placeholder="اكتب هنا …" placeholderTextColor={C.pale} style={styles.textInput} /><Pressable onPress={onMic} disabled={starting} style={styles.textMic}><Text style={styles.micSmallGlyph}>{starting ? '…' : listening ? '■' : '♩'}</Text></Pressable></View>{error ? <Text style={styles.errorText}>{error}</Text> : null}{result ? <ScrollView style={styles.textResult}><Text style={styles.liveTranslation}>{result}</Text></ScrollView> : null}<Pressable onPress={onTranslate} disabled={busy || !text.trim()} style={styles.primaryButton}><Text style={styles.primaryText}>{busy ? 'جارٍ الترجمة…' : 'ترجم'}</Text></Pressable></View>;
 }
 function NewSessionScreen({ assistants, assistant, title, context, source, target, focus, busy, onBack, onAssistant, onTitle, onContext, onSource, onTarget, onFocus, onBegin }: { assistants: KhateerAssistant[]; assistant: KhateerAssistant; title: string; context: string; source: Language; target: Language; focus: string[]; busy: boolean; onBack: () => void; onAssistant: (a: KhateerAssistant) => void; onTitle: (s: string) => void; onContext: (s: string) => void; onSource: (l: Language) => void; onTarget: (l: Language) => void; onFocus: (v: string[]) => void; onBegin: () => void }) {
   const toggle = (v: string) => onFocus(focus.includes(v) ? focus.filter((x) => x !== v) : [...focus, v]);
@@ -307,7 +371,33 @@ function NewSessionScreen({ assistants, assistant, title, context, source, targe
 function AddAssistantScreen({ name, description, duties, skills, onBack, onName, onDescription, onDuties, onSkills, onSave }: { name: string; description: string; duties: string; skills: string; onBack: () => void; onName: (s: string) => void; onDescription: (s: string) => void; onDuties: (s: string) => void; onSkills: (s: string) => void; onSave: () => void }) {
   return <KeyboardAvoidingView style={styles.standalone} behavior={Platform.OS === 'ios' ? 'padding' : undefined}><AppHeader title="إضافة مساعد" onBack={onBack} /><ScrollView contentContainerStyle={styles.formContent} keyboardShouldPersistTaps="handled"><Field label="اسم المساعد *" value={name} onChange={onName} placeholder="مثال: مساعد المعارض" /><Field label="وصفه الوظيفي" value={description} onChange={onDescription} placeholder="ما خبرة هذا المساعد؟" /><Field label="ماذا يفعل؟" value={duties} onChange={onDuties} multiline placeholder="اكتب تعليماته ومهامه" /><Field label="المهارات (افصل بينها بفاصلة)" value={skills} onChange={onSkills} placeholder="التفاوض، الأسعار، الشحن" /><Pressable onPress={onSave} style={styles.primaryButton}><Text style={styles.primaryText}>حفظ المساعد</Text></Pressable></ScrollView></KeyboardAvoidingView>;
 }
-function SettingsScreen({ onBack, onReset }: { onBack: () => void; onReset: () => void }) { return <View style={styles.standalone}><AppHeader title="الإعدادات" onBack={onBack} /><View style={styles.settingsCard}><BrandMark /><Text style={styles.settingsTitle}>KHATEER AI</Text><Text style={styles.settingsText}>نسخة تجريبية — الترجمة الصوتية تستخدم محرك التعرف المتاح في جهازك.</Text><Text style={styles.settingsText}>حفظ الجلسات والمساعدين: Supabase</Text><Text style={styles.settingsText}>الصور: ستتوفر لاحقاً</Text><Pressable style={styles.actionChip} onPress={onReset}><Text style={styles.actionChipText}>إدارة البيانات المحفوظة</Text></Pressable></View></View>; }
+function SettingsScreen({ engine, onEngineChange, onBack, onReset }: {
+  engine: SpeechEngine; onEngineChange: (engine: SpeechEngine) => void; onBack: () => void; onReset: () => void;
+}) {
+  const options = [
+    { value: 'phone', label: 'محرك الهاتف (الافتراضي)' },
+    { value: 'qwen', label: 'Alibaba Cloud (Qwen)' },
+  ] as const;
+  return <View style={styles.standalone}>
+    <AppHeader title="الإعدادات" onBack={onBack} />
+    <ScrollView>
+      <View style={styles.settingsCard}>
+        <BrandMark />
+        <Text style={styles.settingsTitle}>KHATEER AI</Text>
+        <Text style={styles.sectionLabel}>محرك التعرف الصوتي</Text>
+        {options.map(({ value, label }) => <Pressable
+          key={value} accessibilityRole="radio" accessibilityState={{ checked: engine === value }}
+          style={[styles.modalOption, styles.engineOption, engine === value && styles.selectedChoice]}
+          onPress={() => onEngineChange(value)}
+        ><Text style={styles.choiceText}>{engine === value ? '✓  ' : ''}{label}</Text></Pressable>)}
+        {engine === 'qwen' && <Text style={styles.settingsText}>يُرسل الصوت إلى Alibaba Cloud أثناء تشغيل الميكروفون. يتطلب الإنترنت.</Text>}
+        <Text style={styles.settingsText}>حفظ الجلسات والمساعدين: Supabase</Text>
+        <Text style={styles.settingsText}>الصور: ستتوفر لاحقاً</Text>
+        <Pressable style={styles.actionChip} onPress={onReset}><Text style={styles.actionChipText}>إدارة البيانات المحفوظة</Text></Pressable>
+      </View>
+    </ScrollView>
+  </View>;
+}
 function LanguagePicker({ value, onClose, onChoose }: { value: Language; onClose: () => void; onChoose: (v: Language) => void }) { return <View style={styles.modalBackdrop}><View style={styles.modalCard}><Text style={styles.sectionLabel}>اختر اللغة</Text>{(['ar-SA', 'zh-CN'] as Language[]).map((item) => <Pressable key={item} onPress={() => onChoose(item)} style={[styles.modalOption, value === item && styles.selectedChoice]}><Text style={styles.choiceText}>{languageName(item)}</Text></Pressable>)}<Pressable onPress={onClose} style={styles.modalOption}><Text style={styles.choiceText}>إلغاء</Text></Pressable></View></View>; }
 function Field({ label, value, onChange, placeholder, multiline = false }: { label: string; value: string; onChange: (s: string) => void; placeholder: string; multiline?: boolean }) { return <View style={styles.fieldWrap}><Text style={styles.fieldLabel}>{label}</Text><TextInput value={value} onChangeText={onChange} placeholder={placeholder} placeholderTextColor={C.muted} multiline={multiline} style={[styles.fieldInput, multiline && styles.multilineInput]} textAlign="right" textAlignVertical={multiline ? 'top' : 'center'} /></View>; }
 function LanguageToggle({ value, onChange }: { value: Language; onChange: (l: Language) => void }) { return <View style={styles.languageToggle}>{(['zh-CN', 'ar-SA'] as Language[]).map((item) => <Pressable key={item} onPress={() => onChange(item)} style={[styles.languageToggleItem, value === item && styles.languageToggleActive]}><Text style={styles.languageLabel}>{languageName(item)}</Text></Pressable>)}</View>; }
@@ -319,12 +409,12 @@ const styles = StyleSheet.create({
   header: { minHeight: 72, paddingTop: 7, paddingBottom: 10 }, headerRow: { flexDirection: 'row', alignItems: 'center', gap: 12 }, headerTitle: { flex: 1, textAlign: 'right', color: C.pale, fontFamily: 'Cairo_700Bold', fontSize: 24, lineHeight: 38 }, headerSubtitle: { textAlign: 'right', color: C.muted, fontFamily: 'Cairo_400Regular', fontSize: 13, marginTop: -3 },
   brandMark: { width: 42, height: 34 }, homeHeader: { height: 60, justifyContent: 'center', alignItems: 'flex-start' }, homeBrand: { flexDirection: 'row', alignItems: 'center', gap: 9 }, homeBrandText: { color: C.pale, fontFamily: 'Cairo_700Bold', fontSize: 16, letterSpacing: 0.5 },
   back: { width: 38, height: 38, borderRadius: 13, backgroundColor: C.cardAlt, alignItems: 'center', justifyContent: 'center' }, backText: { color: C.amber, fontSize: 36, lineHeight: 40, marginTop: -6 },
-  homeGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 12, marginTop: 2 }, cardGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 12, marginTop: 9 }, featureCard: { width: '48.2%', minHeight: 240, borderRadius: 29, backgroundColor: C.card, padding: 16, overflow: 'hidden' }, featureTitle: { textAlign: 'right', color: C.pale, fontFamily: 'Cairo_700Bold', fontSize: 16, lineHeight: 25 }, featureDesc: { textAlign: 'right', color: C.muted, fontFamily: 'Cairo_400Regular', fontSize: 14, lineHeight: 21, marginTop: 5, minHeight: 43 }, featureIcon: { flex: 1, alignItems: 'center', justifyContent: 'center', marginTop: 5 }, tileIllustration: { width: 100, height: 98 }, cardDisabled: { opacity: 0.56 }, helperText: { textAlign: 'center', color: C.muted, fontFamily: 'Cairo_400Regular', fontSize: 12, marginTop: 8 }, emojiAvatar: { flex: 1, alignItems: 'center', justifyContent: 'center', marginTop: 8 }, assistantIllustration: { width: 100, height: 110 }, avatarText: { fontSize: 52 }, addCard: { alignItems: 'stretch' }, plusIcon: { flex: 1, alignItems: 'center', justifyContent: 'center' }, plusCircle: { height: 72, width: 72, borderRadius: 36, borderWidth: 3, borderColor: C.disabled, alignItems: 'center', justifyContent: 'center' }, plusText: { color: C.disabled, fontSize: 48, lineHeight: 52, fontWeight: '200' },
+  homeGrid: { marginTop: 2 }, cardGrid: { gap: 12, marginTop: 9 }, cardRow: { flexDirection: 'row', gap: 12 }, cardCell: { flex: 1, minWidth: 0 }, featureCard: { flex: 1, minHeight: 240, borderRadius: 29, backgroundColor: C.card, padding: 16, overflow: 'hidden' }, featureTitle: { textAlign: 'right', color: C.pale, fontFamily: 'Cairo_700Bold', fontSize: 16, lineHeight: 25 }, featureDesc: { textAlign: 'right', color: C.muted, fontFamily: 'Cairo_400Regular', fontSize: 14, lineHeight: 21, marginTop: 5, minHeight: 43 }, featureIcon: { flex: 1, alignItems: 'center', justifyContent: 'center', marginTop: 5 }, tileIllustration: { width: 100, height: 98 }, cardDisabled: { opacity: 0.56 }, helperText: { textAlign: 'center', color: C.muted, fontFamily: 'Cairo_400Regular', fontSize: 12, marginTop: 8 }, emojiAvatar: { flex: 1, alignItems: 'center', justifyContent: 'center', marginTop: 8 }, assistantIllustration: { width: 100, height: 110 }, avatarText: { fontSize: 52 }, addCard: { alignItems: 'stretch' }, plusIcon: { flex: 1, alignItems: 'center', justifyContent: 'center' }, plusCircle: { height: 72, width: 72, borderRadius: 36, borderWidth: 3, borderColor: C.disabled, alignItems: 'center', justifyContent: 'center' }, plusText: { color: C.disabled, fontSize: 48, lineHeight: 52, fontWeight: '200' },
   navWrap: { height: 84, paddingHorizontal: 14, paddingBottom: 6, flexDirection: 'row', alignItems: 'center', gap: 10 }, nav: { flex: 1, height: 62, borderRadius: 32, backgroundColor: C.card, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 4 }, navItem: { flex: 1, height: 52, alignItems: 'center', justifyContent: 'center', borderRadius: 26, gap: 0 }, navActive: { backgroundColor: '#7d7d7d' }, navImage: { width: 27, height: 28 }, navLabel: { color: '#c28f41', fontSize: 10, lineHeight: 15, fontFamily: 'Cairo_600SemiBold' }, navActiveText: { color: C.amber }, navLive: { height: 60, width: 60, borderRadius: 30, backgroundColor: C.orange, alignItems: 'center', justifyContent: 'center' }, liveChatIcon: { width: 44, height: 43, alignItems: 'center', justifyContent: 'center' }, liveChatBubble: { width: 39, height: 32, borderWidth: 2, borderColor: '#fff', borderRadius: 19, alignItems: 'center', justifyContent: 'center' }, liveChatDots: { flexDirection: 'row', alignItems: 'center', gap: 4 }, liveChatDot: { width: 4, height: 4, borderRadius: 2, backgroundColor: '#fff' }, liveChatTail: { position: 'absolute', width: 10, height: 10, left: 4, bottom: 1, borderLeftWidth: 2, borderBottomWidth: 2, borderColor: '#fff', backgroundColor: C.orange, transform: [{ rotate: '-45deg' }] },
   historyRow: { minHeight: 68, backgroundColor: C.cardAlt, borderRadius: 35, marginTop: 15, paddingHorizontal: 17, flexDirection: 'row', alignItems: 'center', gap: 15 }, historyGlyph: { fontSize: 24, color: C.muted }, historyAvatar: { width: 34, height: 42, alignItems: 'center', justifyContent: 'center' }, historyTitle: { color: C.pale, textAlign: 'right', fontFamily: 'Cairo_700Bold', fontSize: 15 }, historyDate: { color: C.muted, textAlign: 'right', fontFamily: 'Cairo_400Regular', fontSize: 13 }, empty: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 22 }, emptyText: { color: C.muted, textAlign: 'center', fontFamily: 'Cairo_400Regular', fontSize: 16, lineHeight: 25 },
   languageRow: { height: 52, flexDirection: 'row', alignItems: 'center', gap: 9, marginTop: 1, marginBottom: 10 }, languageButton: { flex: 1, height: 39, borderRadius: 13, backgroundColor: C.cardAlt, alignItems: 'center', justifyContent: 'center' }, languageLabel: { color: C.pale, fontFamily: 'Cairo_600SemiBold', fontSize: 15 }, swapButton: { width: 34, alignItems: 'center', justifyContent: 'center' }, swapGlyph: { color: C.pale, fontSize: 25 }, liveCard: { flex: 1, minHeight: 220, borderRadius: 28, backgroundColor: C.card, padding: 22 }, liveSource: { color: C.pale, fontFamily: 'Cairo_400Regular', fontSize: 22, lineHeight: 34, textAlign: 'right', marginTop: 7 }, liveTranslation: { color: C.amber, fontFamily: 'Cairo_600SemiBold', fontSize: 21, lineHeight: 34, textAlign: 'right', marginTop: 18 }, micHint: { color: C.muted, textAlign: 'center', fontFamily: 'Cairo_400Regular', fontSize: 12, minHeight: 22, marginTop: 7 }, micLarge: { width: 56, height: 56, borderRadius: 28, backgroundColor: C.amber, alignItems: 'center', justifyContent: 'center', alignSelf: 'center', marginBottom: 9 }, micListening: { backgroundColor: '#e97868' }, micLargeGlyph: { color: C.ink, fontSize: 24 },
   assistantScroll: { flex: 1 }, assistantScrollInner: { gap: 12, paddingBottom: 8 }, chatTranslation: { backgroundColor: C.card, borderRadius: 25, paddingHorizontal: 18, paddingVertical: 17, minHeight: 215 }, chatAssistant: { backgroundColor: '#464039', borderColor: '#9b782e', borderWidth: 1, borderRadius: 24, padding: 17, minHeight: 155 }, sectionLabel: { color: C.amber, textAlign: 'right', fontFamily: 'Cairo_600SemiBold', fontSize: 14, marginBottom: 8 }, chatText: { color: C.pale, textAlign: 'right', fontFamily: 'Cairo_400Regular', fontSize: 16, lineHeight: 26 }, assistantName: { color: C.amber, textAlign: 'right', fontFamily: 'Cairo_700Bold', fontSize: 18, marginBottom: 7 }, micSmall: { width: 46, height: 46, borderRadius: 23, backgroundColor: C.amber, alignItems: 'center', justifyContent: 'center', alignSelf: 'center', marginTop: 12 }, micSmallGlyph: { color: C.ink, fontSize: 22 }, messageBubble: { backgroundColor: C.cardAlt, borderRadius: 16, padding: 12, marginTop: 9 }, assistantMessage: { borderColor: '#9b782e', borderWidth: 1 }, actionRow: { flexDirection: 'row', gap: 9, marginTop: 8 }, actionChip: { flex: 1, minHeight: 40, borderRadius: 14, backgroundColor: '#454241', alignItems: 'center', justifyContent: 'center', paddingHorizontal: 8 }, actionChipText: { color: C.pale, fontFamily: 'Cairo_600SemiBold', fontSize: 12, textAlign: 'center' }, composer: { minHeight: 58, borderRadius: 29, backgroundColor: C.card, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 8, marginTop: 9 }, composerInput: { flex: 1, color: C.pale, textAlign: 'right', paddingHorizontal: 12, fontFamily: 'Cairo_400Regular', fontSize: 14, maxHeight: 90 }, sendCircle: { width: 44, height: 44, borderRadius: 22, backgroundColor: C.amber, alignItems: 'center', justifyContent: 'center' }, sendGlyph: { color: C.ink, fontSize: 23 }, errorText: { color: '#ff8d7b', fontSize: 12, textAlign: 'right', fontFamily: 'Cairo_400Regular' },
   textCard: { flex: 1, borderRadius: 28, backgroundColor: C.card, padding: 18 }, textInput: { flex: 1, color: C.pale, textAlign: 'right', fontFamily: 'Cairo_400Regular', fontSize: 20, lineHeight: 32 }, textMic: { width: 42, height: 42, borderRadius: 21, backgroundColor: C.amber, alignItems: 'center', justifyContent: 'center', alignSelf: 'flex-start' }, textResult: { maxHeight: 180, backgroundColor: C.cardAlt, borderRadius: 18, padding: 14, marginTop: 10 }, primaryButton: { backgroundColor: C.amber, borderRadius: 15, minHeight: 48, alignItems: 'center', justifyContent: 'center', marginTop: 13 }, primaryText: { color: C.ink, fontFamily: 'Cairo_700Bold', fontSize: 16 },
   formContent: { paddingBottom: 18 }, fieldWrap: { marginBottom: 15 }, fieldLabel: { color: C.pale, fontFamily: 'Cairo_700Bold', fontSize: 15, textAlign: 'right', marginBottom: 5 }, fieldInput: { minHeight: 48, borderRadius: 14, borderWidth: 1, borderColor: '#6b6663', backgroundColor: C.cardAlt, paddingHorizontal: 14, color: C.pale, fontFamily: 'Cairo_400Regular', fontSize: 15 }, multilineInput: { minHeight: 94, paddingTop: 12 }, assistantChoices: { gap: 9, paddingBottom: 15 }, assistantChoice: { backgroundColor: C.cardAlt, borderRadius: 14, borderWidth: 1, borderColor: '#66615e', paddingHorizontal: 12, paddingVertical: 10 }, selectedChoice: { borderColor: C.amber, borderWidth: 2 }, choiceText: { color: C.pale, fontFamily: 'Cairo_600SemiBold', fontSize: 14, textAlign: 'right' }, languageToggle: { flexDirection: 'row', gap: 10, marginBottom: 14 }, languageToggleItem: { flex: 1, minHeight: 43, borderRadius: 13, backgroundColor: C.cardAlt, alignItems: 'center', justifyContent: 'center', borderColor: '#66615e', borderWidth: 1 }, languageToggleActive: { borderColor: C.amber, borderWidth: 2 }, focusRow: { flexDirection: 'row', justifyContent: 'flex-start', gap: 9, marginBottom: 8 }, focusChip: { borderRadius: 12, borderWidth: 1, borderColor: '#6b6663', paddingHorizontal: 13, paddingVertical: 7 }, focusSelected: { backgroundColor: C.cardAlt, borderColor: C.amber }, focusText: { color: C.pale, fontFamily: 'Cairo_400Regular', fontSize: 13 },
-  settingsCard: { alignItems: 'center', backgroundColor: C.card, borderRadius: 24, padding: 25, gap: 14, marginTop: 18 }, settingsTitle: { color: C.pale, fontFamily: 'Cairo_700Bold', fontSize: 24 }, settingsText: { color: C.muted, textAlign: 'center', fontFamily: 'Cairo_400Regular', fontSize: 14 }, modalBackdrop: { ...StyleSheet.absoluteFill, backgroundColor: '#0009', justifyContent: 'flex-end', zIndex: 9 }, modalCard: { backgroundColor: C.cardAlt, borderTopLeftRadius: 24, borderTopRightRadius: 24, padding: 22, gap: 9, paddingBottom: 36 }, modalOption: { padding: 14, backgroundColor: C.card, borderRadius: 13 }, warning: { backgroundColor: '#5b4037', paddingHorizontal: 12, paddingVertical: 7 }, warningText: { textAlign: 'right', color: '#ffcf9f', fontFamily: 'Cairo_400Regular', fontSize: 11 },
+  engineOption: { alignSelf: 'stretch' }, settingsCard: { alignItems: 'center', backgroundColor: C.card, borderRadius: 24, padding: 25, gap: 14, marginTop: 18 }, settingsTitle: { color: C.pale, fontFamily: 'Cairo_700Bold', fontSize: 24 }, settingsText: { color: C.muted, textAlign: 'center', fontFamily: 'Cairo_400Regular', fontSize: 14 }, modalBackdrop: { ...StyleSheet.absoluteFill, backgroundColor: '#0009', justifyContent: 'flex-end', zIndex: 9 }, modalCard: { backgroundColor: C.cardAlt, borderTopLeftRadius: 24, borderTopRightRadius: 24, padding: 22, gap: 9, paddingBottom: 36 }, modalOption: { padding: 14, backgroundColor: C.card, borderRadius: 13 }, warning: { backgroundColor: '#5b4037', paddingHorizontal: 12, paddingVertical: 7 }, warningText: { textAlign: 'right', color: '#ffcf9f', fontFamily: 'Cairo_400Regular', fontSize: 11 },
 });
