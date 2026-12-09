@@ -2,18 +2,13 @@
   "expo": {
     "name": "KHATEER AI",
     "slug": "khateer-ai",
-    "version": "0.1.4",
+    "version": "0.2.0",
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
+    "icon": "./assets/khateer-icon.png",
+    "androidNavigationBar": { "backgroundColor": "#303131", "barStyle": "light-content" },
     "plugins": [
       "./plugins/withChinaMavenMirror",
-      [
-        "expo-audio",
-        {
-          "microphonePermission": "يسمح KHATEER AI باستخدام الميكروفون لتسجيل المحادثة وتحويلها إلى نص.",
-          "recordAudioAndroid": true
-        }
-      ],
       [
         "expo-speech-recognition",
         {
@@ -37,7 +32,11 @@
     },
     "android": {
       "package": "com.khateerai.app",
-      "versionCode": 5
+      "versionCode": 6,
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/khateer-icon.png",
+        "backgroundColor": "#292a2a"
+      }
     }
   }
 }

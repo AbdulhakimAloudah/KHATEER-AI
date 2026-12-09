@@ -1,30 +1,41 @@
 # KHATEER AI
 
-React Native and Expo application for KHATEER AI.
+KHATEER AI is a private, single-owner Expo and React Native app for Arabic–Chinese conversation translation. The Android APK communicates directly with the hosted Supabase project and does not depend on this computer, Metro, or a local proxy.
 
-## Local development
+## Features
 
-1. Install Node.js 24 or newer and Android Studio/Android SDK.
-2. Run `npm install`.
-3. Copy `.env.example` to `.env` and set `DEEPSEEK_API_KEY`.
-4. Set `EXPO_PUBLIC_ASR_URL` to a host address reachable by the phone, for example `http://192.168.1.10:3000/asr` when the PC address is `192.168.1.10`.
-5. Start the local ASR proxy with `npm run api`.
-6. In another terminal, run `npm run android`.
+- Live speech recognition with the phone's native recognizer (`expo-speech-recognition`), Arabic `ar-SA` and Simplified Chinese `zh-CN`, with partial words shown while speaking.
+- DeepSeek streams an Arabic translation and a short explanation of each finalized phrase through a Supabase Edge Function. The DeepSeek key remains in Supabase secrets.
+- Text translation, custom assistants, session context and focus tags, questions grounded in the saved conversation, session summaries, sharing, and persistent session history.
+- Sessions and custom assistants are stored in Supabase Postgres under the app's private anonymous owner identity. No account registration screen is shown.
+- Image translation is intentionally unavailable in this release.
 
-## Install on a physical Android phone
+## Supabase setup
 
-The Android APK talks to the ASR proxy running on this PC. Keep the phone and PC on the same Wi-Fi network, set `EXPO_PUBLIC_ASR_URL` to the PC's current local IPv4 address, run `npm run api`, and install `dist/KHATEER-AI-HONOR.apk`. If Windows Firewall prompts when starting the proxy, allow private-network access. Rebuild the APK after changing the PC address.
+1. Put the project's Supabase URL and publishable key in the local `.env` as `EXPO_PUBLIC_SUPABASE_URL` and `EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY`.
+2. Keep `DEEPSEEK_API_KEY` in Supabase Edge Function secrets; never add it to an `EXPO_PUBLIC_` variable or to the APK.
+3. Apply `supabase/migrations/202612090001_khateer_private_data.sql` to the linked project's production database.
+4. Deploy the `assistant` Edge Function. It uses the stored `DEEPSEEK_API_KEY` and streams translation output to the app.
+5. Enable anonymous sign-in in Supabase Auth. The app persists its private session locally; this is internal and does not add a login screen.
 
-## Native speech-recognition test
+## Build an Android APK
 
-The standalone `SpeechRecognitionTestScreen.tsx` test harness uses `expo-speech-recognition` and is selected only when building with `EXPO_PUBLIC_SPEECH_TEST=1`. Set `KHATEER_SPEECH_TEST=1` for Expo prebuild to give the test app its own package ID (`com.khateerai.speechtest`), so it can be installed beside KHATEER AI. The default test mode permits the native system recognizer to use the internet; the operating-system provider may still choose on-device processing. The optional on-device-only mode requires installed language models. The harness displays the selected service, reported locales, interim and final results, events, and an approximate latency from speech detection to the first partial result. This test screen makes no DeepSeek requests.
+Requirements: Node.js 24+, Java 17, Android SDK, and the Android licenses accepted.
 
-The app records mono, 16 kHz WAV locally and sends a new audio segment to the local proxy every 15 seconds, then submits the final segment when recording stops. Recording starts without depending on network availability; the proxy forwards each segment to DeepSeek Speech-to-Text and the DeepSeek assistant, keeping the API key out of the mobile app. The app displays the Arabic translation and explanation, answers questions from the current transcript, and summarizes it on request. DeepSeek's ASR endpoint does not stream partial results, so the UI updates as each segment finishes. Production builds need an HTTPS backend URL. Android builds also use an Aliyun Google Maven mirror so required AndroidX packages can be fetched from networks where `dl.google.com` times out.
+```powershell
+npm install
+npx expo prebuild --platform android
+Push-Location android
+./gradlew.bat assembleRelease
+Pop-Location
+```
 
-## Commands
+The release APK is generated under `android/app/build/outputs/apk/release/`. Copy it to `dist/KHATEER-AI.apk` for delivery. No local API process is needed after installation. Speech recognition availability and its online/offline behavior depend on the recognizer installed on the phone and its language/network setup. DeepSeek translation and Supabase history require internet access.
 
-- `npm run start` — start Expo Metro
-- `npm run android` — build and run the Android app
-- `npm run ios` — build and run the iOS app (requires macOS/Xcode)
-- `npm run api` — run the local DeepSeek ASR proxy
-- `npm run typecheck` — check TypeScript
+## Development and checks
+
+- `npm run start` starts Expo Metro for development only.
+- `npm run typecheck` runs the TypeScript check.
+- `npx supabase functions deploy assistant --project-ref abxyzpovqyodshlkqfmf --yes` deploys the hosted assistant function when the current Supabase CLI token has function-deploy access.
+
+The `backend/` folder contains the former local proxy and is not used by the installed app.
