@@ -12,6 +12,7 @@ const kinds = ['stated', 'agreement', 'proposal', 'open_question', 'uncertain'];
 const missing = 'لا توجد معلومات بهذا الخصوص في المحادثة';
 const uuidPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const normalize = (s: string) => s.normalize('NFKC').replace(/\s+/gu, ' ').trim();
+const quoteKey = (s: string) => normalize(s).replace(/[\u064B-\u065F\u0670]/gu, '');
 const limited = (s: unknown, length: number) => typeof s === 'string' ? s.trim().slice(0, length) : '';
 const objects = (value: unknown): Record<string, unknown>[] =>
   Array.isArray(value) ? value.filter((v) => v && typeof v === 'object' && !Array.isArray(v)) : [];
@@ -22,8 +23,9 @@ export function validatedSources(value: unknown, segments: Segment[]): Source[] 
   for (const item of objects(value)) {
     const segment = byId.get(String(item.segment_id));
     const quote = limited(item.quote, 400);
-    if (!segment || normalize(quote).length < 4) continue;
-    if (![segment.source_text, segment.translation].some((text) => normalize(text).includes(normalize(quote)))) continue;
+    const key = quoteKey(quote);
+    if (!segment || key.length < 4) continue;
+    if (![segment.source_text, segment.translation].some((text) => quoteKey(text).includes(key))) continue;
     if (!result.some((source) => source.segment_id === segment.id && source.quote === quote)) {
       result.push({ segment_id: segment.id, batch_number: segment.batch_number, quote });
     }
@@ -39,7 +41,7 @@ export function mergeFacts(previous: Fact[], updates: unknown, batch: number, se
     const topic = limited(item.topic, 100);
     const text = limited(item.text, 280);
     const kind = limited(item.kind, 30);
-    const [source] = validatedSources([item.source], segments);
+    const [source] = validatedSources([item.source ?? { segment_id: item.segment_id, quote: item.quote }], segments);
     if (!topic || !text || !source || !kinds.includes(kind)) continue;
     const id = `${batch}:${facts.length + 1}`;
     if (facts.some((fact) => !fact.replaced_by && normalize(fact.topic) === normalize(topic)
@@ -124,17 +126,23 @@ export async function handleSavedAssistant(request: Request, input: SavedRequest
     try {
       const result = await model(`${policy} ${sourceRules} ${focusPolicy}
 حلّل الدفعة حسب تخصص المساعد. لا تعلق على التحية أو لمجرد غياب معلومة، ولا تكرر الترجمة. أعد
-{memory_updates:[{topic,text,kind,source,replaces}],context_summary_update:null أو ملخص قصير,comment:null أو تعليق عربي مفيد,sources:[]}.
-kind واحد من stated/agreement/proposal/open_question/uncertain. لا ترفع عرضاً إلى اتفاق دون دليل. عند تغيّر معلومة استخدم نفس topic وضع replaces بمعرف المعلومة القديمة. اربط التعليق بمصدر مباشر من الدفعة الحالية. أعط الأولوية لأهم أربعة تحديثات، واختصر التعليق لجملة أو جملتين. يمكن تحديث الذاكرة من دون تعليق.`, {
+{"memory_updates":[{"topic":"اسم المعلومة","text":"المعلومة","kind":"proposal","segment_id":"انسخ id من المقطع","quote":"انسخ جزءاً من النص الأصلي أو الترجمة","replaces":null}],"context_summary_update":"ملخص قصير أو null","comment":null,"sources":[{"segment_id":"انسخ id من المقطع","quote":"انسخ الدليل"}]}.
+استخدم أسماء الحقول كما هي. لا تضع الدليل تحت حقل مختلف. احفظ عرض السعر أو الموعد المهم في memory_updates حتى لو ذكرت المعلومة في الملخص وحتى لو لم تكتب تعليقاً. kind واحد من stated/agreement/proposal/open_question/uncertain. لا ترفع عرضاً إلى اتفاق دون دليل. عند تغيّر المعلومة استخدم نفس topic وضع replaces بمعرف المعلومة القديمة. اربط التعليق بمصدر مباشر من الدفعة الحالية. أعط الأولوية لأهم أربعة تحديثات، واختصر التعليق لجملة أو جملتين. إذا لم تكتب تعليقاً اجعل sources فارغة.`, {
         ...info, batch, segments: evidence(rows), relevant_facts: relevant(memory, rows.map((s) => s.translation || s.source_text).join(' ')),
         recent_chat: recent.slice(0, 6).reverse().map(({ role, content }) => ({ role, content: content.slice(0, 700) })),
       });
       if (!Array.isArray(result.memory_updates) || !Array.isArray(result.sources)) throw new Error('رد تحليل غير مكتمل.');
       const sources = validatedSources(result.sources, rows);
       const comment = sources.length ? limited(result.comment, 550) : '';
+      const facts = mergeFacts(memory.facts, result.memory_updates, batch, rows);
+      const validUpdates = objects(result.memory_updates).filter((update) =>
+        validatedSources([update.source ?? { segment_id: update.segment_id, quote: update.quote }], rows).length);
+      if (result.memory_updates.length && !validUpdates.length) {
+        throw new Error('لم تتطابق مصادر الحقائق التي أعادها المساعد مع الدفعة. أعد المحاولة.');
+      }
       return { memory: await commitMemory({
         ...memory, summary: limited(result.context_summary_update, 1200) || memory.summary,
-        facts: mergeFacts(memory.facts, result.memory_updates, batch, rows),
+        facts,
         batches: { ...memory.batches, [batch]: { status: 'finished', comment, sources: comment ? sources : [], usage: { ...usage }, created_at: new Date().toISOString() } },
       }), usage };
     } catch (error) {

@@ -30,6 +30,8 @@ function fixture() {
   const route = async (address, options) => {
     const url = new URL(address);
     const q = url.searchParams;
+    if (url.pathname === '/auth/v1/user') return options.headers.Authorization === 'Bearer session'
+      ? Response.json({ id: 'owner' }) : Response.json({}, { status: 401 });
     if (url.hostname === 'api.deepseek.com') {
       assert.equal(JSON.parse(options.body).stream, true);
       return new Response(new ReadableStream({ start(controller) { upstreams.push(controller); } }));
@@ -60,8 +62,8 @@ function fixture() {
   load('../supabase/functions/assistant/index.ts', {
     './session-memory.ts': saved, '../_shared/sse.ts': sse, './answer-preview.ts': preview,
   }, globals);
-  const open = () => handler(new Request('https://db.test/functions/v1/assistant', {
-    method: 'POST', headers: { apikey: 'client', Authorization: 'Bearer session' },
+  const open = (authorization = 'Bearer session') => handler(new Request('https://db.test/functions/v1/assistant', {
+    method: 'POST', headers: { apikey: 'client', ...(authorization ? { Authorization: authorization } : {}) },
     body: JSON.stringify({ mode: 'question_saved', sessionId, questionId, stream: true }),
   }));
   const upstream = async (index) => {
@@ -71,6 +73,13 @@ function fixture() {
   };
   return { open, upstream, replies };
 }
+
+test('publishable key without a valid Auth session cannot open a provider request', async () => {
+  const f = fixture();
+  assert.equal((await f.open('')).status, 401);
+  assert.equal((await f.open('Bearer publishable-key')).status, 401);
+  assert.deepEqual(f.replies, []);
+});
 
 test('answer preview handles split unicode and never exposes source JSON', () => {
   const prefix = '{"status":"grounded","answer":"';

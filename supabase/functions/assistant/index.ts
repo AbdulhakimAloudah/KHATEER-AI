@@ -40,6 +40,25 @@ function assistantContext(profile?: AssistantProfile) {
 Deno.serve(async (request) => {
   if (request.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
   if (request.method !== "POST") return json(405, { error: "الطريقة غير مدعومة." });
+  // The gateway may accept a publishable project key by itself. Require an
+  // actual Supabase Auth session before any billable provider request.
+  const authorization = request.headers.get("authorization");
+  if (!authorization || !/^Bearer\s+\S+$/i.test(authorization)) return json(401, { error: "يلزم تسجيل الدخول." });
+  const authUrl = Deno.env.get("SUPABASE_URL");
+  const authKey = Deno.env.get("SUPABASE_ANON_KEY") || request.headers.get("apikey");
+  if (!authUrl || !authKey) return json(503, { error: "تعذّر التحقق من جلسة الدخول." });
+  try {
+    const user = await fetch(`${authUrl}/auth/v1/user`, {
+      headers: { apikey: authKey, Authorization: authorization },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (user.status === 401 || user.status === 403) return json(401, { error: "جلسة الدخول غير صالحة." });
+    if (!user.ok) return json(503, { error: "تعذّر التحقق من جلسة الدخول." });
+    const identity = await user.json();
+    if (typeof identity?.id !== "string") return json(401, { error: "جلسة الدخول غير صالحة." });
+  } catch {
+    return json(503, { error: "تعذّر التحقق من جلسة الدخول." });
+  }
   const apiKey = Deno.env.get("DEEPSEEK_API_KEY");
   if (!apiKey) return json(503, { error: "خدمة DeepSeek غير مهيأة على الخادم." });
 

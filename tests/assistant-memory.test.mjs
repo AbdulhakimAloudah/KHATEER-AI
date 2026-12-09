@@ -83,6 +83,15 @@ test('new offers keep the previous price and do not promote it to an agreement',
   assert.equal(before[0].replaced_by, undefined);
 });
 
+test('flat analysis sources accept Arabic diacritic variation without ignoring changed numbers', () => {
+  const row = segment(2, 'عرض السعر 18 يوانًا للقطعة.', 2);
+  const [fact] = mergeFacts([], [{
+    kind: 'proposal', topic: 'السعر', text: 'عرض السعر 18 يوانًا', segment_id: row.id, quote: '18 يواناً للقطعة',
+  }], 2, [row]);
+  assert.equal(fact.source.segment_id, row.id);
+  assert.deepEqual(validatedSources([source(row, '1.8 يواناً للقطعة')], [row]), []);
+});
+
 test('analysis can be silent, retries a failed batch, and skips already committed work', async (t) => {
   const f = fixture(t, [segment(1, 'أهلا وسهلا', 1), segment(2, 'مغادرة الفندق الساعة 12', 2)]);
   await assert.rejects(f.analyze(2, () => { throw Error('out of order'); }), /الدفعة السابقة/);
