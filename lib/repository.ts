@@ -1,10 +1,11 @@
 import { supabase } from './supabase';
 import { ensureSupabaseSession } from './cloud';
+import type { AssistantMemory, AssistantSource } from './assistantTypes';
 
 export type KhateerAssistant = { id: string; name: string; description: string; duties: string; skills: string[]; builtin?: boolean };
-export type KhateerSession = { id: string; title: string; context: string; assistant_id: string; source_language: string; target_language: string; focus: string[]; summary: string; created_at: string; updated_at: string };
-export type KhateerSegment = { id: string; source_text: string; translation: string; explanation: string; created_at: string };
-export type KhateerMessage = { id: string; role: 'user' | 'assistant'; content: string; created_at: string };
+export type KhateerSession = { id: string; title: string; context: string; assistant_id: string; source_language: string; target_language: string; focus: string[]; summary: string; created_at: string; updated_at: string; assistant_memory?: AssistantMemory };
+export type KhateerSegment = { id: string; source_text: string; translation: string; explanation: string; created_at: string; batch_number?: number | null };
+export type KhateerMessage = { id: string; role: 'user' | 'assistant'; content: string; created_at: string; assistant_meta?: { version?: number; reply_to?: string; sources?: AssistantSource[]; usage?: Record<string, number> } };
 
 async function ownerId() {
   const session = await ensureSupabaseSession();
@@ -35,8 +36,19 @@ export async function addAssistant(item: Omit<KhateerAssistant, 'id' | 'builtin'
 }
 export async function listSessions(): Promise<KhateerSession[]> {
   const user = await ownerId();
-  const result = await supabase.from('khateer_sessions').select('*').eq('owner_id', user).order('updated_at', { ascending: false });
+  const result = await supabase.from('khateer_sessions').select('id,title,context,assistant_id,source_language,target_language,focus,summary,created_at,updated_at').eq('owner_id', user).order('updated_at', { ascending: false });
   return (check(result) as KhateerSession[]).map((item) => ({ ...item, context: item.context ?? '', focus: item.focus ?? [], summary: item.summary ?? '' }));
+}
+export async function getSession(id: string): Promise<KhateerSession> {
+  const user = await ownerId();
+  return check(await supabase.from('khateer_sessions').select('*').eq('id', id).eq('owner_id', user).single()) as KhateerSession;
+}
+
+export async function sealBatch(sessionId: string, segmentIds: string[]): Promise<number> {
+  await ownerId();
+  const result = check(await supabase.rpc('khateer_seal_batch', { p_session: sessionId, p_segments: segmentIds }));
+  if (!Number.isInteger(result) || result < 1) throw new Error('تعذّر تثبيت رقم الدفعة.');
+  return result;
 }
 export async function createSession(input: Pick<KhateerSession, 'title' | 'context' | 'assistant_id' | 'source_language' | 'target_language' | 'focus'>): Promise<KhateerSession> {
   const user = await ownerId();
@@ -50,12 +62,18 @@ export async function updateSession(id: string, patch: Partial<Pick<KhateerSessi
 }
 export async function listSegments(sessionId: string): Promise<KhateerSegment[]> {
   const user = await ownerId();
-  const result = await supabase.from('khateer_segments').select('id,source_text,translation,explanation,created_at').eq('session_id', sessionId).eq('owner_id', user).order('created_at', { ascending: true });
-  return check(result) as KhateerSegment[];
+  const rows: KhateerSegment[] = [];
+  for (let offset = 0; ; offset += 500) {
+    const result = await supabase.from('khateer_segments').select('id,source_text,translation,explanation,created_at,batch_number')
+      .eq('session_id', sessionId).eq('owner_id', user).order('created_at', { ascending: true }).order('id', { ascending: true }).range(offset, offset + 499);
+    const page = check(result) as KhateerSegment[];
+    rows.push(...page);
+    if (page.length < 500) return rows;
+  }
 }
 export async function addSegment(sessionId: string, item: KhateerSegment): Promise<void> {
   const user = await ownerId();
-  const result = await supabase.from('khateer_segments').insert({ ...item, session_id: sessionId, owner_id: user });
+  const result = await supabase.from('khateer_segments').upsert({ ...item, session_id: sessionId, owner_id: user }, { onConflict: 'id', ignoreDuplicates: true });
   if (result.error) throw new Error(result.error.message);
   const update = await supabase.from('khateer_sessions').update({ updated_at: new Date().toISOString() }).eq('id', sessionId).eq('owner_id', user);
   if (update.error) throw new Error(update.error.message);
@@ -67,11 +85,17 @@ export async function updateSegment(sessionId: string, segmentId: string, patch:
 }
 export async function listMessages(sessionId: string): Promise<KhateerMessage[]> {
   const user = await ownerId();
-  const result = await supabase.from('khateer_messages').select('id,role,content,created_at').eq('session_id', sessionId).eq('owner_id', user).order('created_at', { ascending: true });
-  return check(result) as KhateerMessage[];
+  const rows: KhateerMessage[] = [];
+  for (let offset = 0; ; offset += 500) {
+    const result = await supabase.from('khateer_messages').select('id,role,content,created_at,assistant_meta')
+      .eq('session_id', sessionId).eq('owner_id', user).order('created_at', { ascending: true }).order('id', { ascending: true }).range(offset, offset + 499);
+    const page = check(result) as KhateerMessage[];
+    rows.push(...page);
+    if (page.length < 500) return rows;
+  }
 }
 export async function addMessage(sessionId: string, item: KhateerMessage): Promise<void> {
   const user = await ownerId();
-  const result = await supabase.from('khateer_messages').insert({ ...item, session_id: sessionId, owner_id: user });
+  const result = await supabase.from('khateer_messages').upsert({ ...item, session_id: sessionId, owner_id: user }, { onConflict: 'id', ignoreDuplicates: true });
   if (result.error) throw new Error(result.error.message);
 }

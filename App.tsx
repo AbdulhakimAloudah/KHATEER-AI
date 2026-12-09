@@ -6,9 +6,10 @@ import {
   ActivityIndicator, Alert, Image, KeyboardAvoidingView, Platform, Pressable, ScrollView,
   SafeAreaView, Share, StatusBar as NativeStatusBar, StyleSheet, Text, TextInput, View,
 } from 'react-native';
-import { assistantRequest, ensureSupabaseSession, streamInterpretation } from './lib/cloud';
-import { addAssistant, addMessage, addSegment, createSession, getAssistant, listAssistants, listMessages, listSegments, listSessions, updateSegment, updateSession } from './lib/repository';
+import { askSavedQuestion, assistantRequest, ensureSupabaseSession, streamInterpretation } from './lib/cloud';
+import { addAssistant, addMessage, createSession, getAssistant, getSession, listAssistants, listMessages, listSegments, listSessions, updateSession } from './lib/repository';
 import type { KhateerAssistant, KhateerMessage, KhateerSegment, KhateerSession } from './lib/repository';
+import { createAssistantBatches } from './lib/assistantBatches';
 import { useQwenSpeech } from './lib/qwenSpeech';
 
 type Screen = 'home' | 'assistants' | 'history' | 'live' | 'assistant' | 'text' | 'newSession' | 'settings' | 'addAssistant';
@@ -28,6 +29,12 @@ const uid = () => 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (char)
   return (char === 'x' ? random : (random & 0x3) | 0x8).toString(16);
 });
 const formatDate = (value: string) => new Date(value).toLocaleDateString('en-CA');
+const pendingQuestionKey = (id: string) => `khateer.assistant.questions.${id}`;
+const pendingQuestions = (id: string): KhateerMessage[] => JSON.parse(localStorage.getItem(pendingQuestionKey(id)) ?? '[]');
+function storePendingQuestions(id: string, messages: KhateerMessage[]) {
+  if (messages.length) localStorage.setItem(pendingQuestionKey(id), JSON.stringify(messages));
+  else localStorage.removeItem(pendingQuestionKey(id));
+}
 
 export default function App() {
   const [fontsLoaded] = useFonts({ Cairo_400Regular, Cairo_600SemiBold, Cairo_700Bold });
@@ -54,6 +61,8 @@ export default function App() {
   const [explanation, setExplanation] = useState('');
   const [recognitionError, setRecognitionError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [answering, setAnswering] = useState(false);
+  const [analysisError, setAnalysisError] = useState('');
   const [backendError, setBackendError] = useState('');
   const [question, setQuestion] = useState('');
   const [manualText, setManualText] = useState('');
@@ -69,6 +78,24 @@ export default function App() {
   const savedFinalRef = useRef('');
   const currentSegmentsRef = useRef<KhateerSegment[]>([]);
   const currentMessagesRef = useRef<KhateerMessage[]>([]);
+  const inFlightQuestions = useRef(new Set<string>());
+  const queuedTranslations = useRef(0);
+  const [batches] = useState(() => createAssistantBatches({
+    onNumber: (id, ids, number) => {
+      if (sessionRef.current?.id !== id) return;
+      currentSegmentsRef.current = currentSegmentsRef.current.map((part) =>
+        ids.includes(part.id) ? { ...part, batch_number: number } : part);
+      setSegments(currentSegmentsRef.current);
+    },
+    onMemory: (id, memory) => {
+      if (sessionRef.current?.id !== id) return;
+      const updated = { ...sessionRef.current, assistant_memory: memory };
+      sessionRef.current = updated;
+      setCurrentSession(updated);
+      setAnalysisError('');
+    },
+    onError: (id, message) => { if (sessionRef.current?.id === id) setAnalysisError(message); },
+  }));
 
   useEffect(() => { sessionRef.current = currentSession; }, [currentSession]);
   useEffect(() => { languageRef.current = sourceLanguage; }, [sourceLanguage]);
@@ -97,39 +124,52 @@ export default function App() {
     nextSegments.push(segment);
     currentSegmentsRef.current = nextSegments;
     setSegments(nextSegments);
-    const sourceSaved = localSession ? addSegment(localSession.id, segment) : Promise.resolve();
+    const profile = getAssistant(localSession?.assistant_id ?? assistantChoice.id, assistants);
+    if (localSession) {
+      try { batches.capture(localSession.id, segment, profile); }
+      catch { setRecognitionError('لم يتمكن التطبيق من حفظ النص على الجهاز.'); }
+    }
     const previousContext = nextSegments.slice(-7, -1).map((item) => `原文: ${item.source_text}\nالعربية: ${item.translation}`).join('\n');
+    const from = (localSession?.source_language as Language | undefined) ?? languageRef.current;
+    const to = (localSession?.target_language as Language | undefined) ?? (from === 'zh-CN' ? 'ar-SA' : 'zh-CN');
+    queuedTranslations.current += 1;
     setBusy(true);
+    const updateTranslation = (tr: string, ex: string) => {
+      if (localSession ? sessionRef.current?.id !== localSession.id : Boolean(sessionRef.current)) return;
+      if (!currentSegmentsRef.current.some((item) => item.id === segment.id)) return;
+      currentSegmentsRef.current = currentSegmentsRef.current.map((item) => item.id === segment.id ? { ...item, translation: tr, explanation: ex } : item);
+      setSegments(currentSegmentsRef.current);
+      setTranslation(currentSegmentsRef.current.map((item) => item.translation).filter(Boolean).join('\n'));
+      if (!localSession) setExplanation(ex);
+    };
     const request = queueRef.current.then(async () => {
       try {
-        await sourceSaved;
         const result = await streamInterpretation({
           text, transcript: previousContext, context: [localSession?.context, previousContext].filter(Boolean).join('\n'),
-          assistant: getAssistant(localSession?.assistant_id ?? assistantChoice.id, assistants),
-          sourceLanguage: languageName((localSession?.source_language as Language | undefined) ?? languageRef.current), targetLanguage: languageName((localSession?.target_language as Language | undefined) ?? (languageRef.current === 'zh-CN' ? 'ar-SA' : 'zh-CN')),
+          assistant: profile,
+          sourceLanguage: languageName(from), targetLanguage: languageName(to),
           focus: localSession?.focus ?? [],
-        }, (tr, ex) => {
-          currentSegmentsRef.current = currentSegmentsRef.current.map((item) => item.id === segment.id ? { ...item, translation: tr, explanation: ex } : item);
-          setSegments([...currentSegmentsRef.current]);
-          setTranslation(currentSegmentsRef.current.map((item) => item.translation).filter(Boolean).join('\n'));
-          setExplanation(ex);
-        });
-        const updated = { ...segment, translation: result.translation, explanation: result.explanation };
-        currentSegmentsRef.current = currentSegmentsRef.current.map((item) => item.id === segment.id ? updated : item);
-        setSegments([...currentSegmentsRef.current]);
-        const priorTranslation = currentSegmentsRef.current.slice(0, -1).map((item) => item.translation).filter(Boolean).join('\n');
-        setTranslation([priorTranslation, result.translation].filter(Boolean).join('\n'));
-        setExplanation(result.explanation);
+          translationOnly: !!localSession,
+        }, updateTranslation);
+        updateTranslation(result.translation, result.explanation);
         if (localSession) {
-          await updateSegment(localSession.id, segment.id, { translation: result.translation, explanation: result.explanation });
+          void batches.translated(localSession.id, { ...segment, ...result }).catch(() => {
+            if (sessionRef.current?.id === localSession.id) setAnalysisError('تعذّرت مزامنة الترجمة. تبقى محفوظة على الجهاز لإعادة المحاولة.');
+          });
           setSessions((items) => items.map((item) => item.id === localSession.id ? { ...item, updated_at: new Date().toISOString() } : item));
         }
       } catch (error) {
-        setRecognitionError(error instanceof Error ? error.message : 'تعذّرت ترجمة العبارة.');
+        if (localSession ? sessionRef.current?.id === localSession.id : !sessionRef.current) {
+          updateTranslation('', '');
+          setRecognitionError(error instanceof Error ? error.message : 'تعذّرت ترجمة العبارة.');
+        }
       }
     });
     queueRef.current = request.then(() => undefined, () => undefined);
-    void request.finally(() => setBusy(false));
+    void request.finally(() => {
+      queuedTranslations.current -= 1;
+      if (!queuedTranslations.current) setBusy(false);
+    });
   };
 
   const displayPartial = (text: string) => {
@@ -141,6 +181,11 @@ export default function App() {
     else persistFinalText(text);
   };
   const finishSpeech = (error?: string) => {
+    if (speechScreen.current === 'assistant' && sessionRef.current) {
+      const session = sessionRef.current;
+      batches.flush(session.id, getAssistant(session.assistant_id, assistants));
+    }
+    speechScreen.current = 'home';
     activeEngine.current = null;
     setListening(false);
     setRecognitionStarting(false);
@@ -213,6 +258,7 @@ export default function App() {
     try {
       const session = await createSession({ title: sessionTitle.trim(), context: sessionContext.trim(), assistant_id: assistantChoice.id, source_language: sourceLanguage, target_language: targetLanguage, focus });
       setCurrentSession(session); sessionRef.current = session; setSegments([]); currentSegmentsRef.current = []; setMessages([]); currentMessagesRef.current = [];
+      setAnalysisError(''); setAnswering(false); setQuestion('');
       setTranslation(''); setExplanation(''); setDraft(''); savedFinalRef.current = ''; setSessions((items) => [session, ...items]); setScreen('assistant');
     } catch (error) { Alert.alert('تعذّر حفظ الجلسة', error instanceof Error ? error.message : 'تحقق من الإنترنت وحاول مجدداً.'); }
     finally { setBusy(false); }
@@ -220,12 +266,23 @@ export default function App() {
   const openSession = async (session: KhateerSession) => {
     setBusy(true);
     try {
-      const [parts, chat] = await Promise.all([listSegments(session.id), listMessages(session.id)]);
-      setCurrentSession(session); sessionRef.current = session; currentSegmentsRef.current = parts; currentMessagesRef.current = chat;
+      const [fresh, remoteParts, remoteChat] = await Promise.all([getSession(session.id), listSegments(session.id), listMessages(session.id)]);
+      const byId = new Map(remoteParts.map((part) => [part.id, part]));
+      for (const part of batches.localSegments(session.id)) {
+        const remote = byId.get(part.id);
+        byId.set(part.id, remote ? { ...remote, translation: part.translation || remote.translation } : part);
+      }
+      const parts = [...byId.values()].sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id));
+      const chat = [...new Map([...remoteChat, ...pendingQuestions(session.id)].map((message) => [message.id, message])).values()];
+      const profile = getAssistant(session.assistant_id, assistants);
+      setCurrentSession(fresh); sessionRef.current = fresh; currentSegmentsRef.current = parts; currentMessagesRef.current = chat;
       setSegments(parts); setMessages(chat); setAssistantChoice(getAssistant(session.assistant_id, assistants));
+      setAnalysisError(Object.values(fresh.assistant_memory?.batches ?? {}).some((item) => item.status === 'failed') ? 'توجد دفعة لم يكتمل تحليلها.' : '');
+      setQuestion(''); setAnswering(inFlightQuestions.current.has(session.id));
       setTranslation(parts.map((item) => item.translation).filter(Boolean).join('\n'));
       setExplanation(parts.map((item) => item.explanation).filter(Boolean).join('\n\n'));
       savedFinalRef.current = ''; setDraft(''); setScreen('assistant');
+      batches.resume(fresh, parts, profile);
     } catch (error) { Alert.alert('تعذّر فتح الجلسة', error instanceof Error ? error.message : 'حاول مرة أخرى.'); }
     finally { setBusy(false); }
   };
@@ -245,18 +302,32 @@ export default function App() {
     } catch (error) { Alert.alert('تعذّرت الترجمة', error instanceof Error ? error.message : 'تحقق من الإنترنت.'); }
     finally { setBusy(false); }
   };
-  const askAssistant = async () => {
-    if (!question.trim() || !currentSession) return;
-    const userMessage: KhateerMessage = { id: uid(), role: 'user', content: question.trim(), created_at: new Date().toISOString() };
-    const current = [...currentMessagesRef.current, userMessage]; currentMessagesRef.current = current; setMessages(current); setQuestion(''); setBusy(true);
+  const answerQuestion = async (session: KhateerSession, userMessage: KhateerMessage) => {
+    if (inFlightQuestions.current.has(session.id)) return;
+    inFlightQuestions.current.add(session.id);
+    setAnswering(true);
     try {
-      await addMessage(currentSession.id, userMessage);
-      const transcript = currentSegmentsRef.current.map((x) => `${x.source_text}\n${x.translation}`).join('\n');
-      const answer = await assistantRequest({ mode: 'question', question: userMessage.content, transcript, context: currentSession.context, assistant: assistantChoice, history: current.slice(-8).map(({ role, content }) => ({ role, content })) });
-      const reply: KhateerMessage = { id: uid(), role: 'assistant', content: answer, created_at: new Date().toISOString() };
-      currentMessagesRef.current = [...currentMessagesRef.current, reply]; setMessages([...currentMessagesRef.current]); await addMessage(currentSession.id, reply);
-    } catch (error) { Alert.alert('تعذّر الحصول على إجابة', error instanceof Error ? error.message : 'تحقق من الإنترنت.'); }
-    finally { setBusy(false); }
+      await addMessage(session.id, userMessage);
+      storePendingQuestions(session.id, pendingQuestions(session.id).filter((message) => message.id !== userMessage.id));
+      await batches.syncOriginals(session.id);
+      const { reply } = await askSavedQuestion(session.id, userMessage.id, getAssistant(session.assistant_id, assistants));
+      if (sessionRef.current?.id === session.id && !currentMessagesRef.current.some((message) => message.id === reply.id)) {
+        currentMessagesRef.current = [...currentMessagesRef.current, reply]; setMessages(currentMessagesRef.current);
+      }
+    } catch (error) {
+      if (sessionRef.current?.id === session.id) Alert.alert('تعذّر الحصول على إجابة', error instanceof Error ? error.message : 'تحقق من الإنترنت.');
+    } finally {
+      inFlightQuestions.current.delete(session.id);
+      if (sessionRef.current?.id === session.id) setAnswering(false);
+    }
+  };
+  const askAssistant = () => {
+    if (!question.trim() || !currentSession || inFlightQuestions.current.has(currentSession.id)) return;
+    const message: KhateerMessage = { id: uid(), role: 'user', content: question.trim(), created_at: new Date().toISOString(), assistant_meta: { version: 1 } };
+    try { storePendingQuestions(currentSession.id, [...pendingQuestions(currentSession.id), message]); }
+    catch { Alert.alert('تعذّر حفظ السؤال على الجهاز.'); return; }
+    currentMessagesRef.current = [...currentMessagesRef.current, message]; setMessages(currentMessagesRef.current); setQuestion('');
+    void answerQuestion(currentSession, message);
   };
   const summarize = async () => {
     if (!currentSession || currentSegmentsRef.current.length === 0) return;
@@ -265,8 +336,14 @@ export default function App() {
       const transcript = currentSegmentsRef.current.map((x) => `الأصل: ${x.source_text}\nالترجمة: ${x.translation}\nالشرح: ${x.explanation}`).join('\n\n');
       const summary = await assistantRequest({ mode: 'summary', transcript, context: currentSession.context, assistant: assistantChoice });
       await updateSession(currentSession.id, { summary });
-      const next = { ...currentSession, summary, updated_at: new Date().toISOString() }; setCurrentSession(next); sessionRef.current = next; setSessions((items) => items.map((item) => item.id === next.id ? next : item));
-      Alert.alert('ملخص المحادثة', summary);
+      const updatedAt = new Date().toISOString();
+      setSessions((items) => items.map((item) => item.id === currentSession.id ? { ...item, summary, updated_at: updatedAt } : item));
+      if (sessionRef.current?.id === currentSession.id) {
+        const next = { ...sessionRef.current, summary, updated_at: updatedAt };
+        sessionRef.current = next;
+        setCurrentSession(next);
+        Alert.alert('ملخص المحادثة', summary);
+      }
     } catch (error) { Alert.alert('تعذّر إعداد الملخص', error instanceof Error ? error.message : 'تحقق من الإنترنت.'); }
     finally { setBusy(false); }
   };
@@ -298,7 +375,7 @@ export default function App() {
       {screen === 'history' && <HistoryScreen sessions={sessions} onOpen={openSession} onTab={switchTab} />}
       {screen === 'newSession' && <NewSessionScreen assistants={assistants} assistant={assistantChoice} title={sessionTitle} context={sessionContext} source={sourceLanguage} target={targetLanguage} focus={focus} busy={busy} onBack={() => setScreen('assistants')} onAssistant={setAssistantChoice} onTitle={setSessionTitle} onContext={setSessionContext} onSource={setSourceLanguage} onTarget={setTargetLanguage} onFocus={setFocus} onBegin={beginSession} />}
       {screen === 'live' && <LiveScreen source={sourceLanguage} target={targetLanguage} draft={draft} translation={translation} busy={busy} listening={listening} starting={recognitionStarting} error={recognitionError} onBack={() => leaveSpeech('home')} onPick={setLanguagePicker} onSwap={() => { setSourceLanguage(targetLanguage); setTargetLanguage(sourceLanguage); }} onMic={() => void startListening()} onStop={stopListening} />}
-      {screen === 'assistant' && <AssistantConversation session={currentSession} assistant={selectedAssistant} segments={segments} messages={messages} draft={draft} translation={translation} explanation={explanation} question={question} busy={busy} listening={listening} starting={recognitionStarting} error={recognitionError} onBack={() => leaveSpeech('history')} onStop={stopListening} onMic={() => void startListening((currentSession?.source_language as Language | undefined) ?? sourceLanguage)} onQuestion={setQuestion} onAsk={() => void askAssistant()} onSummary={() => void summarize()} onShare={() => void shareSession()} />}
+      {screen === 'assistant' && <AssistantConversation session={currentSession} assistant={selectedAssistant} segments={segments} messages={messages} draft={draft} translation={translation} explanation={explanation} question={question} busy={busy} answering={answering} analysisError={analysisError} listening={listening} starting={recognitionStarting} error={recognitionError} onBack={() => leaveSpeech('history')} onStop={stopListening} onMic={() => void startListening((currentSession?.source_language as Language | undefined) ?? sourceLanguage)} onQuestion={setQuestion} onAsk={askAssistant} onRetryQuestion={(message) => { if (currentSession) void answerQuestion(currentSession, message); }} onRetryAnalysis={() => { if (currentSession) { setAnalysisError(''); batches.retry(currentSession.id, selectedAssistant); } }} onSummary={() => void summarize()} onShare={() => void shareSession()} />}
       {screen === 'text' && <TextTranslationScreen source={sourceLanguage} target={targetLanguage} text={manualText} result={manualTranslation} busy={busy} listening={listening} starting={recognitionStarting} error={recognitionError} onBack={() => leaveSpeech('home')} onSource={setSourceLanguage} onTarget={setTargetLanguage} onSwap={() => { setSourceLanguage(targetLanguage); setTargetLanguage(sourceLanguage); }} onText={setManualText} onTranslate={() => void translateManual()} onMic={() => void startListening(sourceLanguage)} />}
       {screen === 'settings' && <SettingsScreen engine={speechEngine} onEngineChange={(engine) => { localStorage.setItem(speechEngineKey, engine); setSpeechEngine(engine); }} onBack={() => setScreen('home')} onReset={() => Alert.alert('حذف الجلسات', 'لا يوجد خيار حذف تلقائي؛ الجلسات محفوظة في حسابك الخاص.')} />}
       {screen === 'addAssistant' && <AddAssistantScreen name={newName} description={newDescription} duties={newDuties} skills={newSkills} onBack={() => setScreen('assistants')} onName={setNewName} onDescription={setNewDescription} onDuties={setNewDuties} onSkills={setNewSkills} onSave={() => void saveCustomAssistant()} />}
@@ -358,8 +435,15 @@ function HistoryScreen({ sessions, onOpen, onTab }: { sessions: KhateerSession[]
 function LiveScreen({ source, target, draft, translation, busy, listening, starting, error, onBack, onPick, onSwap, onMic, onStop }: { source: Language; target: Language; draft: string; translation: string; busy: boolean; listening: boolean; starting: boolean; error: string; onBack: () => void; onPick: (key: 'source' | 'target') => void; onSwap: () => void; onMic: () => void; onStop: () => void }) {
   return <View style={styles.standalone}><AppHeader title="الترجمة المباشرة" onBack={onBack} /><View style={styles.languageRow}><Pressable style={styles.languageButton} onPress={() => onPick('target')} disabled={listening || starting}><Text style={styles.languageLabel}>{languageName(target)}⌄</Text></Pressable><Pressable style={styles.swapButton} onPress={onSwap}><Text style={styles.swapGlyph}>←</Text></Pressable><Pressable style={styles.languageButton} onPress={() => onPick('source')} disabled={listening || starting}><Text style={styles.languageLabel}>{languageName(source)}⌄</Text></Pressable></View><View style={styles.liveCard}><ScrollView><Text style={styles.liveSource}>{draft || (listening ? 'أستمع إليك…' : 'تحدث ليظهر الكلام هنا…')}</Text>{translation ? <Text style={styles.liveTranslation}>{translation}</Text> : busy ? <Text style={styles.helperText}>جارٍ ترجمة العبارة…</Text> : null}</ScrollView></View><Text style={styles.micHint}>{error || 'اضغط للتحدث'}</Text><Pressable onPress={listening ? onStop : onMic} disabled={starting} style={[styles.micLarge, listening && styles.micListening]}><Text style={styles.micLargeGlyph}>{starting ? '…' : listening ? '■' : '♩'}</Text></Pressable></View>;
 }
-function AssistantConversation({ session, assistant, segments, messages, draft, translation, explanation, question, busy, listening, starting, error, onBack, onMic, onStop, onQuestion, onAsk, onSummary, onShare }: { session: KhateerSession | null; assistant: KhateerAssistant; segments: KhateerSegment[]; messages: KhateerMessage[]; draft: string; translation: string; explanation: string; question: string; busy: boolean; listening: boolean; starting: boolean; error: string; onBack: () => void; onMic: () => void; onStop: () => void; onQuestion: (s: string) => void; onAsk: () => void; onSummary: () => void; onShare: () => void }) {
-  return <KeyboardAvoidingView style={styles.standalone} behavior={Platform.OS === 'ios' ? 'padding' : undefined}><AppHeader title="ترجمة مع مساعد" subtitle={session?.title ?? 'جلسة ترجمة جديدة'} onBack={onBack} /><ScrollView style={styles.assistantScroll} contentContainerStyle={styles.assistantScrollInner} keyboardShouldPersistTaps="handled"><View style={styles.chatTranslation}><Text style={styles.sectionLabel}>النص المترجم هنا …</Text><Text style={styles.chatText}>{draft || segments.map((item) => item.source_text).join('\n') || 'ابدأ التحدث لعرض النص هنا.'}</Text>{translation ? <Text style={styles.liveTranslation}>{translation}</Text> : null}<Pressable onPress={listening ? onStop : onMic} disabled={starting} style={[styles.micSmall, listening && styles.micListening]}><Text style={styles.micSmallGlyph}>{starting ? '…' : listening ? '■' : '♩'}</Text></Pressable></View><View style={styles.chatAssistant}><Text style={styles.sectionLabel}>تعليق المساعد هنا …</Text><Text style={styles.assistantName}>{assistant.name}</Text><Text style={styles.chatText}>{busy ? 'جارٍ تحليل الكلام وترجمته…' : explanation || 'سيشرح المساعد المقصود ويجيب عن أسئلتك حول المحادثة.'}</Text>{messages.map((item) => <View key={item.id} style={[styles.messageBubble, item.role === 'assistant' && styles.assistantMessage]}><Text style={styles.chatText}>{item.content}</Text></View>)}</View></ScrollView>{error ? <Text style={styles.errorText}>{error}</Text> : null}<View style={styles.actionRow}><Pressable onPress={onShare} style={styles.actionChip}><Text style={styles.actionChipText}>إرسال للمشاركة</Text></Pressable><Pressable onPress={onSummary} disabled={busy || !segments.length} style={styles.actionChip}><Text style={styles.actionChipText}>أهم النقاط السابقة</Text></Pressable></View><View style={styles.composer}><TextInput value={question} onChangeText={onQuestion} onSubmitEditing={onAsk} placeholder="اكتب هنا …" placeholderTextColor={C.muted} style={styles.composerInput} returnKeyType="send" /><Pressable onPress={onAsk} disabled={busy} style={styles.sendCircle}><Text style={styles.sendGlyph}>➤</Text></Pressable></View></KeyboardAvoidingView>;
+function AssistantConversation({ session, assistant, segments, messages, draft, translation, explanation, question, busy, answering, analysisError, listening, starting, error, onBack, onMic, onStop, onQuestion, onAsk, onRetryQuestion, onRetryAnalysis, onSummary, onShare }: { session: KhateerSession | null; assistant: KhateerAssistant; segments: KhateerSegment[]; messages: KhateerMessage[]; draft: string; translation: string; explanation: string; question: string; busy: boolean; answering: boolean; analysisError: string; listening: boolean; starting: boolean; error: string; onBack: () => void; onMic: () => void; onStop: () => void; onQuestion: (s: string) => void; onAsk: () => void; onRetryQuestion: (message: KhateerMessage) => void; onRetryAnalysis: () => void; onSummary: () => void; onShare: () => void }) {
+  const answered = new Set(messages.map((message) => message.assistant_meta?.reply_to));
+  const comments = Object.entries(session?.assistant_memory?.batches ?? {})
+    .filter(([, item]) => item.status === 'finished' && item.comment)
+    .map(([number, item]) => `(${number}) ${item.comment}`);
+  return <KeyboardAvoidingView style={styles.standalone} behavior={Platform.OS === 'ios' ? 'padding' : undefined}><AppHeader title="ترجمة مع مساعد" subtitle={session?.title ?? 'جلسة ترجمة جديدة'} onBack={onBack} /><ScrollView style={styles.assistantScroll} contentContainerStyle={styles.assistantScrollInner} keyboardShouldPersistTaps="handled"><View style={styles.chatTranslation}><Text style={styles.sectionLabel}>النص المترجم هنا …</Text><Text style={styles.chatText}>{draft || segments.map((item) => item.source_text).join('\n') || 'ابدأ التحدث لعرض النص هنا.'}</Text>{translation ? <Text style={styles.liveTranslation}>{translation}</Text> : null}<Pressable onPress={listening ? onStop : onMic} disabled={starting} style={[styles.micSmall, listening && styles.micListening]}><Text style={styles.micSmallGlyph}>{starting ? '…' : listening ? '■' : '♩'}</Text></Pressable></View><View style={styles.chatAssistant}><Text style={styles.sectionLabel}>تعليق المساعد هنا …</Text><Text style={styles.assistantName}>{assistant.name}</Text><Text style={styles.chatText}>{[explanation, ...comments].filter(Boolean).join('\n\n') || 'سيشرح المساعد المقصود ويجيب عن أسئلتك حول المحادثة.'}</Text>{messages.map((item) => <View key={item.id} style={[styles.messageBubble, item.role === 'assistant' && styles.assistantMessage]}><Text style={styles.chatText}>{item.content}</Text>{item.assistant_meta?.sources?.map((source) => <Text key={source.segment_id + source.quote} style={styles.helperText}>{source.batch_number ? `المصدر (${source.batch_number})` : 'من مقطع محفوظ'} · {source.quote}</Text>)}{!answering && item.role === 'user' && item.assistant_meta?.version === 1 && !answered.has(item.id) ? <Pressable style={styles.actionChip} onPress={() => onRetryQuestion(item)}><Text style={styles.actionChipText}>إعادة المحاولة</Text></Pressable> : null}</View>)}
+    {answering ? <Text style={styles.helperText}>جارٍ إعداد الإجابة…</Text> : null}
+    {analysisError ? <Pressable style={styles.actionChip} onPress={onRetryAnalysis}><Text style={styles.actionChipText}>{analysisError} · إعادة المحاولة</Text></Pressable> : null}
+    </View></ScrollView>{error ? <Text style={styles.errorText}>{error}</Text> : null}<View style={styles.actionRow}><Pressable onPress={onShare} style={styles.actionChip}><Text style={styles.actionChipText}>إرسال للمشاركة</Text></Pressable><Pressable onPress={onSummary} disabled={busy || !segments.length} style={styles.actionChip}><Text style={styles.actionChipText}>أهم النقاط السابقة</Text></Pressable></View><View style={styles.composer}><TextInput value={question} onChangeText={onQuestion} onSubmitEditing={onAsk} placeholder="اكتب هنا …" placeholderTextColor={C.muted} style={styles.composerInput} returnKeyType="send" /><Pressable onPress={onAsk} disabled={answering} style={styles.sendCircle}><Text style={styles.sendGlyph}>➤</Text></Pressable></View></KeyboardAvoidingView>;
 }
 function TextTranslationScreen({ source, target, text, result, busy, listening, starting, error, onBack, onSource, onTarget, onSwap, onText, onTranslate, onMic }: { source: Language; target: Language; text: string; result: string; busy: boolean; listening: boolean; starting: boolean; error: string; onBack: () => void; onSource: (v: Language) => void; onTarget: (v: Language) => void; onSwap: () => void; onText: (v: string) => void; onTranslate: () => void; onMic: () => void }) {
   return <View style={styles.standalone}><AppHeader title="ترجمة كتابية" onBack={onBack} /><View style={styles.languageRow}><Pressable style={styles.languageButton} onPress={() => onTarget(target === 'ar-SA' ? 'zh-CN' : 'ar-SA')}><Text style={styles.languageLabel}>{languageName(target)}⌄</Text></Pressable><Pressable style={styles.swapButton} onPress={onSwap}><Text style={styles.swapGlyph}>←</Text></Pressable><Pressable style={styles.languageButton} onPress={() => onSource(source === 'ar-SA' ? 'zh-CN' : 'ar-SA')}><Text style={styles.languageLabel}>{languageName(source)}⌄</Text></Pressable></View><View style={styles.textCard}><TextInput value={text} onChangeText={onText} multiline textAlignVertical="top" placeholder="اكتب هنا …" placeholderTextColor={C.pale} style={styles.textInput} /><Pressable onPress={onMic} disabled={starting} style={styles.textMic}><Text style={styles.micSmallGlyph}>{starting ? '…' : listening ? '■' : '♩'}</Text></Pressable></View>{error ? <Text style={styles.errorText}>{error}</Text> : null}{result ? <ScrollView style={styles.textResult}><Text style={styles.liveTranslation}>{result}</Text></ScrollView> : null}<Pressable onPress={onTranslate} disabled={busy || !text.trim()} style={styles.primaryButton}><Text style={styles.primaryText}>{busy ? 'جارٍ الترجمة…' : 'ترجم'}</Text></Pressable></View>;

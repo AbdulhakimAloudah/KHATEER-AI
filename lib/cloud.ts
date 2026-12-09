@@ -1,5 +1,7 @@
 import { supabase } from './supabase';
-import type { KhateerAssistant } from './repository';
+import { fetch as expoFetch } from 'expo/fetch';
+import type { KhateerAssistant, KhateerMessage } from './repository';
+import type { AssistantMemory } from './assistantTypes';
 
 export async function ensureSupabaseSession() {
   const current = await supabase.auth.getSession();
@@ -20,7 +22,13 @@ type AssistantPayload = {
 };
 
 export async function assistantRequest(payload: AssistantPayload): Promise<string> {
-  const { data, error } = await supabase.functions.invoke<{ answer?: string; error?: string }>('assistant', { body: payload });
+  const data = await invokeAssistant<{ answer?: string }>(payload);
+  if (typeof data?.answer !== 'string') throw new Error('أعاد المساعد رداً غير مكتمل.');
+  return data.answer;
+}
+
+async function invokeAssistant<T>(payload: object): Promise<T> {
+  const { data, error } = await supabase.functions.invoke<T>('assistant', { body: payload });
   if (error) {
     if (error.context instanceof Response) {
       const detail = await error.context.json().catch(() => null) as { error?: string } | null;
@@ -28,8 +36,26 @@ export async function assistantRequest(payload: AssistantPayload): Promise<strin
     }
     throw error;
   }
-  if (typeof data?.answer !== 'string') throw new Error(data?.error ?? 'أعاد المساعد رداً غير مكتمل.');
-  return data.answer;
+  if (!data) throw new Error('أعاد المساعد رداً غير مكتمل.');
+  return data;
+}
+
+export const analyzeSavedBatch = (sessionId: string, batchNumber: number, assistant: KhateerAssistant) =>
+  invokeAssistant<{ memory: AssistantMemory; usage: Record<string, number> }>({ mode: 'analyze_saved', sessionId, batchNumber, assistant });
+export async function askSavedQuestion(sessionId: string, questionId: string, assistant: KhateerAssistant) {
+  const key = `khateer.assistant.search.${sessionId}.${questionId}`;
+  let searchOffset = Number(localStorage.getItem(key) ?? '0');
+  while (true) {
+    const data = await invokeAssistant<{ reply?: KhateerMessage; nextOffset?: number; usage: Record<string, number> }>({
+      mode: 'question_saved', sessionId, questionId, assistant, searchOffset,
+    });
+    if (data.reply) { localStorage.removeItem(key); return { reply: data.reply }; }
+    if (typeof data.nextOffset !== 'number' || !Number.isSafeInteger(data.nextOffset) || data.nextOffset <= searchOffset) {
+      throw new Error('تعذّر متابعة البحث في الجلسة.');
+    }
+    searchOffset = data.nextOffset;
+    localStorage.setItem(key, String(searchOffset));
+  }
 }
 
 type Interpretation = {
@@ -40,6 +66,7 @@ type Interpretation = {
   sourceLanguage: string;
   targetLanguage: string;
   focus: string[];
+  translationOnly?: boolean;
 };
 type InterpretationResult = { translation: string; explanation: string };
 
@@ -56,7 +83,8 @@ export async function streamInterpretation(input: Interpretation, onUpdate: (tra
   if (!url || !key) throw new Error('إعداد اتصال Supabase غير مكتمل.');
   const session = await ensureSupabaseSession();
   if (!session?.access_token) throw new Error('تعذّر إنشاء اتصال آمن.');
-  const response = await fetch(`${url}/functions/v1/assistant`, {
+  const fetchInterpretation = input.translationOnly ? expoFetch : fetch;
+  const response = await fetchInterpretation(`${url}/functions/v1/assistant`, {
     method: 'POST',
     headers: { apikey: key, Authorization: `Bearer ${session.access_token}`, 'Content-Type': 'application/json', Accept: 'text/event-stream, application/json' },
     body: JSON.stringify({ mode: 'interpret', ...input, stream: true }),
@@ -67,6 +95,8 @@ export async function streamInterpretation(input: Interpretation, onUpdate: (tra
   }
 
   let generated = '';
+  let finished = false;
+  let terminalReason: string | undefined;
   const decoder = new TextDecoder();
   let pending = '';
   const consume = (chunk: string) => {
@@ -77,14 +107,20 @@ export async function streamInterpretation(input: Interpretation, onUpdate: (tra
       for (const line of block.split(/\r?\n/)) {
         if (!line.startsWith('data:')) continue;
         const data = line.slice(5).trim();
-        if (!data || data === '[DONE]') continue;
+        if (data === '[DONE]') { finished = true; continue; }
+        if (!data) continue;
         try {
           const json = JSON.parse(data);
           if (json.error) throw new Error(json.error.message ?? 'تعذّر تحليل الكلام.');
+          const reason = json.choices?.[0]?.finish_reason;
+          if (typeof reason === 'string') {
+            terminalReason = reason;
+            if (reason === 'stop') finished = true;
+          }
           const content = json.choices?.[0]?.delta?.content;
           if (typeof content === 'string') {
             generated += content;
-            const sections = splitInterpretation(generated);
+            const sections = input.translationOnly ? { translation: generated, explanation: '' } : splitInterpretation(generated);
             onUpdate(sections.translation, sections.explanation);
           }
         } catch (error) {
@@ -114,7 +150,10 @@ export async function streamInterpretation(input: Interpretation, onUpdate: (tra
     }
     consume(`${raw}\n\n`);
   }
-  const result = splitInterpretation(generated);
+  if (input.translationOnly && (!finished || (terminalReason && terminalReason !== 'stop'))) {
+    throw new Error('انقطع بث الترجمة قبل اكتماله.');
+  }
+  const result = input.translationOnly ? { translation: generated.trim(), explanation: '' } : splitInterpretation(generated);
   if (!result.translation.trim()) throw new Error('لم يرجع المساعد ترجمة. تحقق من الإنترنت وحاول مجدداً.');
   return result;
 }
