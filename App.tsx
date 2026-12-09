@@ -10,6 +10,7 @@ import { askSavedQuestion, assistantRequest, ensureSupabaseSession, streamInterp
 import { addAssistant, addMessage, createSession, getAssistant, getSession, listAssistants, listMessages, listSegments, listSessions, updateSession } from './lib/repository';
 import type { KhateerAssistant, KhateerMessage, KhateerSegment, KhateerSession } from './lib/repository';
 import { createAssistantBatches } from './lib/assistantBatches';
+import { addCustomFocus, focusLabel, hasFocus, suggestedFocus, toggleFocus, uniqueFocus, withoutFocus } from './lib/sessionFocus';
 import { useQwenSpeech } from './lib/qwenSpeech';
 
 type Screen = 'home' | 'assistants' | 'history' | 'live' | 'assistant' | 'text' | 'newSession' | 'settings' | 'addAssistant';
@@ -449,8 +450,81 @@ function TextTranslationScreen({ source, target, text, result, busy, listening, 
   return <View style={styles.standalone}><AppHeader title="ترجمة كتابية" onBack={onBack} /><View style={styles.languageRow}><Pressable style={styles.languageButton} onPress={() => onTarget(target === 'ar-SA' ? 'zh-CN' : 'ar-SA')}><Text style={styles.languageLabel}>{languageName(target)}⌄</Text></Pressable><Pressable style={styles.swapButton} onPress={onSwap}><Text style={styles.swapGlyph}>←</Text></Pressable><Pressable style={styles.languageButton} onPress={() => onSource(source === 'ar-SA' ? 'zh-CN' : 'ar-SA')}><Text style={styles.languageLabel}>{languageName(source)}⌄</Text></Pressable></View><View style={styles.textCard}><TextInput value={text} onChangeText={onText} multiline textAlignVertical="top" placeholder="اكتب هنا …" placeholderTextColor={C.pale} style={styles.textInput} /><Pressable onPress={onMic} disabled={starting} style={styles.textMic}><Text style={styles.micSmallGlyph}>{starting ? '…' : listening ? '■' : '♩'}</Text></Pressable></View>{error ? <Text style={styles.errorText}>{error}</Text> : null}{result ? <ScrollView style={styles.textResult}><Text style={styles.liveTranslation}>{result}</Text></ScrollView> : null}<Pressable onPress={onTranslate} disabled={busy || !text.trim()} style={styles.primaryButton}><Text style={styles.primaryText}>{busy ? 'جارٍ الترجمة…' : 'ترجم'}</Text></Pressable></View>;
 }
 function NewSessionScreen({ assistants, assistant, title, context, source, target, focus, busy, onBack, onAssistant, onTitle, onContext, onSource, onTarget, onFocus, onBegin }: { assistants: KhateerAssistant[]; assistant: KhateerAssistant; title: string; context: string; source: Language; target: Language; focus: string[]; busy: boolean; onBack: () => void; onAssistant: (a: KhateerAssistant) => void; onTitle: (s: string) => void; onContext: (s: string) => void; onSource: (l: Language) => void; onTarget: (l: Language) => void; onFocus: (v: string[]) => void; onBegin: () => void }) {
-  const toggle = (v: string) => onFocus(focus.includes(v) ? focus.filter((x) => x !== v) : [...focus, v]);
-  return <KeyboardAvoidingView style={styles.standalone} behavior={Platform.OS === 'ios' ? 'padding' : undefined}><AppHeader title="جلسة جديدة" onBack={onBack} /><ScrollView contentContainerStyle={styles.formContent} keyboardShouldPersistTaps="handled"><Text style={styles.fieldLabel}>اختر المساعد *</Text><ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.assistantChoices}>{assistants.map((item) => <Pressable key={item.id} onPress={() => onAssistant(item)} style={[styles.assistantChoice, assistant.id === item.id && styles.selectedChoice]}><Text style={styles.choiceText}>{item.name}</Text></Pressable>)}</ScrollView><Field label="اسم الجلسة *" value={title} onChange={onTitle} placeholder="لقاء مع مصنع أثاث" /><Field label="السياق (اختياري)" value={context} onChange={onContext} multiline placeholder="أخبر المساعد عن سبب اللقاء أو السياق…" /><Text style={styles.fieldLabel}>لغة المتحدث *</Text><LanguageToggle value={source} onChange={onSource} /><Text style={styles.fieldLabel}>لغة الترجمة *</Text><LanguageToggle value={target} onChange={onTarget} /><Text style={styles.fieldLabel}>التركيز على</Text><View style={styles.focusRow}>{['الأسعار', 'المنتجات'].map((item) => <Pressable key={item} onPress={() => toggle(item)} style={[styles.focusChip, focus.includes(item) && styles.focusSelected]}><Text style={styles.focusText}>{item}</Text></Pressable>)}</View><Pressable disabled={busy} onPress={onBegin} style={styles.primaryButton}><Text style={styles.primaryText}>{busy ? 'جارٍ الحفظ…' : 'ابدأ الجلسة +'}</Text></Pressable></ScrollView></KeyboardAvoidingView>;
+  const [customFocus, setCustomFocus] = useState<string[]>([]);
+  const [focusDraft, setFocusDraft] = useState('');
+  const [showFocusInput, setShowFocusInput] = useState(false);
+  const suggestions = suggestedFocus(assistant);
+  // Keep chosen priorities visible when the assistant's suggestions change.
+  const options = uniqueFocus([...suggestions, ...customFocus, ...focus]);
+
+  const closeFocusInput = () => {
+    setFocusDraft('');
+    setShowFocusInput(false);
+  };
+  const addFocus = () => {
+    if (!focusLabel(focusDraft) || busy) return;
+    const next = addCustomFocus(focusDraft, options, customFocus, focus);
+    setCustomFocus(next.custom);
+    onFocus(next.selected);
+    closeFocusInput();
+  };
+  const removeFocus = (item: string) => {
+    setCustomFocus(withoutFocus(customFocus, item));
+    onFocus(withoutFocus(focus, item));
+  };
+
+  return (
+    <KeyboardAvoidingView style={styles.standalone} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      <AppHeader title="جلسة جديدة" onBack={onBack} />
+      <ScrollView contentContainerStyle={styles.formContent} keyboardShouldPersistTaps="handled">
+        <Text style={styles.fieldLabel}>اختر المساعد *</Text>
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.assistantChoices}>
+          {assistants.map((item) => <Pressable key={item.id} onPress={() => onAssistant(item)} style={[styles.assistantChoice, assistant.id === item.id && styles.selectedChoice]}><Text style={styles.choiceText}>{item.name}</Text></Pressable>)}
+        </ScrollView>
+        <Field label="اسم الجلسة *" value={title} onChange={onTitle} placeholder="لقاء مع مصنع أثاث" />
+        <Field label="السياق (اختياري)" value={context} onChange={onContext} multiline placeholder="أخبر المساعد عن سبب اللقاء أو السياق…" />
+        <Text style={styles.fieldLabel}>لغة المتحدث *</Text>
+        <LanguageToggle value={source} onChange={onSource} />
+        <Text style={styles.fieldLabel}>لغة الترجمة *</Text>
+        <LanguageToggle value={target} onChange={onTarget} />
+        <Text style={styles.fieldLabel}>التركيز على (اختياري)</Text>
+        <View style={[styles.focusRow, styles.focusWrap]}>
+          {options.map((item) => {
+            const selected = hasFocus(focus, item);
+            return (
+              <View key={item} style={styles.focusOption}>
+                <Pressable accessibilityRole="checkbox" accessibilityState={{ checked: selected, disabled: busy }} accessibilityLabel={item} disabled={busy}
+                  onPress={() => onFocus(toggleFocus(focus, item))}
+                  style={[styles.focusChip, styles.focusLabelChip, selected && styles.focusSelected]}>
+                  <Text style={styles.focusText}>{item}{selected ? '  ✓' : ''}</Text>
+                </Pressable>
+                {hasFocus(customFocus, item) && (
+                  <Pressable accessibilityRole="button" accessibilityLabel={'إزالة التركيز: ' + item}
+                    disabled={busy} onPress={() => removeFocus(item)} style={styles.focusChip} hitSlop={4}>
+                    <Text style={styles.focusText}>×</Text>
+                  </Pressable>
+                )}
+              </View>
+            );
+          })}
+          {!showFocusInput && <Pressable accessibilityRole="button" onPress={() => setShowFocusInput(true)} disabled={busy} style={styles.focusChip}>
+            <Text style={styles.focusText}>+ إضافة تركيز</Text>
+          </Pressable>}
+        </View>
+        {showFocusInput && <View style={styles.fieldWrap}>
+          <TextInput accessibilityLabel="عنصر تركيز مخصص" autoFocus editable={!busy} value={focusDraft} onChangeText={setFocusDraft}
+            placeholder="اكتب عنصر التركيز" placeholderTextColor={C.muted} maxLength={60} textAlign="right"
+            returnKeyType="done" onSubmitEditing={addFocus} style={styles.fieldInput} />
+          <View style={styles.focusRow}>
+            <Pressable accessibilityRole="button" disabled={busy || !focusLabel(focusDraft)} onPress={addFocus}
+              style={[styles.focusChip, focusLabel(focusDraft) && styles.focusSelected]}><Text style={styles.focusText}>إضافة</Text></Pressable>
+            <Pressable accessibilityRole="button" disabled={busy} onPress={closeFocusInput} style={styles.focusChip}><Text style={styles.focusText}>إلغاء</Text></Pressable>
+          </View>
+        </View>}
+        <Pressable disabled={busy} onPress={onBegin} style={styles.primaryButton}><Text style={styles.primaryText}>{busy ? 'جارٍ الحفظ…' : 'ابدأ الجلسة +'}</Text></Pressable>
+      </ScrollView>
+    </KeyboardAvoidingView>
+  );
 }
 function AddAssistantScreen({ name, description, duties, skills, onBack, onName, onDescription, onDuties, onSkills, onSave }: { name: string; description: string; duties: string; skills: string; onBack: () => void; onName: (s: string) => void; onDescription: (s: string) => void; onDuties: (s: string) => void; onSkills: (s: string) => void; onSave: () => void }) {
   return <KeyboardAvoidingView style={styles.standalone} behavior={Platform.OS === 'ios' ? 'padding' : undefined}><AppHeader title="إضافة مساعد" onBack={onBack} /><ScrollView contentContainerStyle={styles.formContent} keyboardShouldPersistTaps="handled"><Field label="اسم المساعد *" value={name} onChange={onName} placeholder="مثال: مساعد المعارض" /><Field label="وصفه الوظيفي" value={description} onChange={onDescription} placeholder="ما خبرة هذا المساعد؟" /><Field label="ماذا يفعل؟" value={duties} onChange={onDuties} multiline placeholder="اكتب تعليماته ومهامه" /><Field label="المهارات (افصل بينها بفاصلة)" value={skills} onChange={onSkills} placeholder="التفاوض، الأسعار، الشحن" /><Pressable onPress={onSave} style={styles.primaryButton}><Text style={styles.primaryText}>حفظ المساعد</Text></Pressable></ScrollView></KeyboardAvoidingView>;
@@ -499,6 +573,6 @@ const styles = StyleSheet.create({
   languageRow: { height: 52, flexDirection: 'row', alignItems: 'center', gap: 9, marginTop: 1, marginBottom: 10 }, languageButton: { flex: 1, height: 39, borderRadius: 13, backgroundColor: C.cardAlt, alignItems: 'center', justifyContent: 'center' }, languageLabel: { color: C.pale, fontFamily: 'Cairo_600SemiBold', fontSize: 15 }, swapButton: { width: 34, alignItems: 'center', justifyContent: 'center' }, swapGlyph: { color: C.pale, fontSize: 25 }, liveCard: { flex: 1, minHeight: 220, borderRadius: 28, backgroundColor: C.card, padding: 22 }, liveSource: { color: C.pale, fontFamily: 'Cairo_400Regular', fontSize: 22, lineHeight: 34, textAlign: 'right', marginTop: 7 }, liveTranslation: { color: C.amber, fontFamily: 'Cairo_600SemiBold', fontSize: 21, lineHeight: 34, textAlign: 'right', marginTop: 18 }, micHint: { color: C.muted, textAlign: 'center', fontFamily: 'Cairo_400Regular', fontSize: 12, minHeight: 22, marginTop: 7 }, micLarge: { width: 56, height: 56, borderRadius: 28, backgroundColor: C.amber, alignItems: 'center', justifyContent: 'center', alignSelf: 'center', marginBottom: 9 }, micListening: { backgroundColor: '#e97868' }, micLargeGlyph: { color: C.ink, fontSize: 24 },
   assistantScroll: { flex: 1 }, assistantScrollInner: { gap: 12, paddingBottom: 8 }, chatTranslation: { backgroundColor: C.card, borderRadius: 25, paddingHorizontal: 18, paddingVertical: 17, minHeight: 215 }, chatAssistant: { backgroundColor: '#464039', borderColor: '#9b782e', borderWidth: 1, borderRadius: 24, padding: 17, minHeight: 155 }, sectionLabel: { color: C.amber, textAlign: 'right', fontFamily: 'Cairo_600SemiBold', fontSize: 14, marginBottom: 8 }, chatText: { color: C.pale, textAlign: 'right', fontFamily: 'Cairo_400Regular', fontSize: 16, lineHeight: 26 }, assistantName: { color: C.amber, textAlign: 'right', fontFamily: 'Cairo_700Bold', fontSize: 18, marginBottom: 7 }, micSmall: { width: 46, height: 46, borderRadius: 23, backgroundColor: C.amber, alignItems: 'center', justifyContent: 'center', alignSelf: 'center', marginTop: 12 }, micSmallGlyph: { color: C.ink, fontSize: 22 }, messageBubble: { backgroundColor: C.cardAlt, borderRadius: 16, padding: 12, marginTop: 9 }, assistantMessage: { borderColor: '#9b782e', borderWidth: 1 }, actionRow: { flexDirection: 'row', gap: 9, marginTop: 8 }, actionChip: { flex: 1, minHeight: 40, borderRadius: 14, backgroundColor: '#454241', alignItems: 'center', justifyContent: 'center', paddingHorizontal: 8 }, actionChipText: { color: C.pale, fontFamily: 'Cairo_600SemiBold', fontSize: 12, textAlign: 'center' }, composer: { minHeight: 58, borderRadius: 29, backgroundColor: C.card, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 8, marginTop: 9 }, composerInput: { flex: 1, color: C.pale, textAlign: 'right', paddingHorizontal: 12, fontFamily: 'Cairo_400Regular', fontSize: 14, maxHeight: 90 }, sendCircle: { width: 44, height: 44, borderRadius: 22, backgroundColor: C.amber, alignItems: 'center', justifyContent: 'center' }, sendGlyph: { color: C.ink, fontSize: 23 }, errorText: { color: '#ff8d7b', fontSize: 12, textAlign: 'right', fontFamily: 'Cairo_400Regular' },
   textCard: { flex: 1, borderRadius: 28, backgroundColor: C.card, padding: 18 }, textInput: { flex: 1, color: C.pale, textAlign: 'right', fontFamily: 'Cairo_400Regular', fontSize: 20, lineHeight: 32 }, textMic: { width: 42, height: 42, borderRadius: 21, backgroundColor: C.amber, alignItems: 'center', justifyContent: 'center', alignSelf: 'flex-start' }, textResult: { maxHeight: 180, backgroundColor: C.cardAlt, borderRadius: 18, padding: 14, marginTop: 10 }, primaryButton: { backgroundColor: C.amber, borderRadius: 15, minHeight: 48, alignItems: 'center', justifyContent: 'center', marginTop: 13 }, primaryText: { color: C.ink, fontFamily: 'Cairo_700Bold', fontSize: 16 },
-  formContent: { paddingBottom: 18 }, fieldWrap: { marginBottom: 15 }, fieldLabel: { color: C.pale, fontFamily: 'Cairo_700Bold', fontSize: 15, textAlign: 'right', marginBottom: 5 }, fieldInput: { minHeight: 48, borderRadius: 14, borderWidth: 1, borderColor: '#6b6663', backgroundColor: C.cardAlt, paddingHorizontal: 14, color: C.pale, fontFamily: 'Cairo_400Regular', fontSize: 15 }, multilineInput: { minHeight: 94, paddingTop: 12 }, assistantChoices: { gap: 9, paddingBottom: 15 }, assistantChoice: { backgroundColor: C.cardAlt, borderRadius: 14, borderWidth: 1, borderColor: '#66615e', paddingHorizontal: 12, paddingVertical: 10 }, selectedChoice: { borderColor: C.amber, borderWidth: 2 }, choiceText: { color: C.pale, fontFamily: 'Cairo_600SemiBold', fontSize: 14, textAlign: 'right' }, languageToggle: { flexDirection: 'row', gap: 10, marginBottom: 14 }, languageToggleItem: { flex: 1, minHeight: 43, borderRadius: 13, backgroundColor: C.cardAlt, alignItems: 'center', justifyContent: 'center', borderColor: '#66615e', borderWidth: 1 }, languageToggleActive: { borderColor: C.amber, borderWidth: 2 }, focusRow: { flexDirection: 'row', justifyContent: 'flex-start', gap: 9, marginBottom: 8 }, focusChip: { borderRadius: 12, borderWidth: 1, borderColor: '#6b6663', paddingHorizontal: 13, paddingVertical: 7 }, focusSelected: { backgroundColor: C.cardAlt, borderColor: C.amber }, focusText: { color: C.pale, fontFamily: 'Cairo_400Regular', fontSize: 13 },
+  formContent: { paddingBottom: 18 }, fieldWrap: { marginBottom: 15 }, fieldLabel: { color: C.pale, fontFamily: 'Cairo_700Bold', fontSize: 15, textAlign: 'right', marginBottom: 5 }, fieldInput: { minHeight: 48, borderRadius: 14, borderWidth: 1, borderColor: '#6b6663', backgroundColor: C.cardAlt, paddingHorizontal: 14, color: C.pale, fontFamily: 'Cairo_400Regular', fontSize: 15 }, multilineInput: { minHeight: 94, paddingTop: 12 }, assistantChoices: { gap: 9, paddingBottom: 15 }, assistantChoice: { backgroundColor: C.cardAlt, borderRadius: 14, borderWidth: 1, borderColor: '#66615e', paddingHorizontal: 12, paddingVertical: 10 }, selectedChoice: { borderColor: C.amber, borderWidth: 2 }, choiceText: { color: C.pale, fontFamily: 'Cairo_600SemiBold', fontSize: 14, textAlign: 'right' }, languageToggle: { flexDirection: 'row', gap: 10, marginBottom: 14 }, languageToggleItem: { flex: 1, minHeight: 43, borderRadius: 13, backgroundColor: C.cardAlt, alignItems: 'center', justifyContent: 'center', borderColor: '#66615e', borderWidth: 1 }, languageToggleActive: { borderColor: C.amber, borderWidth: 2 }, focusRow: { flexDirection: 'row', justifyContent: 'flex-start', gap: 9, marginBottom: 8 }, focusChip: { borderRadius: 12, borderWidth: 1, borderColor: '#6b6663', paddingHorizontal: 13, paddingVertical: 7 }, focusWrap: { flexWrap: 'wrap' }, focusOption: { flexDirection: 'row', alignItems: 'center', maxWidth: '100%', gap: 4 }, focusLabelChip: { flexShrink: 1 }, focusSelected: { backgroundColor: C.cardAlt, borderColor: C.amber }, focusText: { color: C.pale, fontFamily: 'Cairo_400Regular', fontSize: 13 },
   engineOption: { alignSelf: 'stretch' }, settingsCard: { alignItems: 'center', backgroundColor: C.card, borderRadius: 24, padding: 25, gap: 14, marginTop: 18 }, settingsTitle: { color: C.pale, fontFamily: 'Cairo_700Bold', fontSize: 24 }, settingsText: { color: C.muted, textAlign: 'center', fontFamily: 'Cairo_400Regular', fontSize: 14 }, modalBackdrop: { ...StyleSheet.absoluteFill, backgroundColor: '#0009', justifyContent: 'flex-end', zIndex: 9 }, modalCard: { backgroundColor: C.cardAlt, borderTopLeftRadius: 24, borderTopRightRadius: 24, padding: 22, gap: 9, paddingBottom: 36 }, modalOption: { padding: 14, backgroundColor: C.card, borderRadius: 13 }, warning: { backgroundColor: '#5b4037', paddingHorizontal: 12, paddingVertical: 7 }, warningText: { textAlign: 'right', color: '#ffcf9f', fontFamily: 'Cairo_400Regular', fontSize: 11 },
 });

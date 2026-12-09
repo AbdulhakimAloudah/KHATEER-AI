@@ -11,7 +11,7 @@ const segment = (index, translation = `عبارة ${index}`, batch = null) => ({
 });
 const source = (row, quote = row.translation) => ({ segment_id: row.id, quote });
 
-function fixture(t, rows, content = 'ماذا ورد في المحادثة؟') {
+function fixture(t, rows, content = 'ماذا ورد في المحادثة؟', focus = []) {
   let memory = { revision: 0, summary: '', facts: [], batches: {} };
   let outage = false;
   const messages = [{ id: questionId, role: 'user', content, created_at: '2026-12-09T00:00:00Z', assistant_meta: {} }];
@@ -25,7 +25,7 @@ function fixture(t, rows, content = 'ماذا ورد في المحادثة؟') {
         if (q.get('assistant_memory->>revision') !== `eq.${memory.revision}`) return Response.json([]);
         memory = JSON.parse(options.body).assistant_memory;
       }
-      return Response.json([{ title: 'جلسة', context: '', focus: [], owner_id: 'user', assistant_memory: memory }]);
+      return Response.json([{ title: 'جلسة', context: '', focus, owner_id: 'user', assistant_memory: memory }]);
     }
     if (options.method !== 'POST') assert.equal(q.get('session_id'), `eq.${sessionId}`);
     if (path.pathname.endsWith('khateer_messages')) {
@@ -127,4 +127,32 @@ test('a retrieval outage preserves the question and differs from a completed sea
   f.setOutage(false);
   assert.equal((await f.ask(model)).reply.content, 'لا توجد معلومات بهذا الخصوص في المحادثة');
   assert.equal(f.messages.length, 2);
+});
+
+test('focus is optional and both analysis and answering consider evidence outside it', async (t) => {
+  const row = segment(1, 'آخر موعد لإلغاء الحجز هو الجمعة', 1);
+  const f = fixture(t, [row], 'متى آخر موعد للإلغاء؟', ['الأسعار', 'رسوم إضافية']);
+  await f.analyze(1, async (instructions, input) => {
+    assert.match(instructions, /لا تعاملها كشروط إلزامية أو حدود للبحث/);
+    assert.deepEqual(input.focus, ['الأسعار', 'رسوم إضافية']);
+    return {
+      memory_updates: [{ kind: 'stated', text: row.translation, topic: 'الإلغاء', source: source(row) }],
+      comment: row.translation, sources: [source(row)],
+    };
+  });
+  const answer = await f.ask(async (instructions, input) => {
+    assert.match(instructions, /أي معلومة مهمة خارجها/);
+    assert.ok(input.relevant_facts.some((fact) => fact.topic === 'الإلغاء'));
+    return { status: 'grounded', answer: row.translation, sources: [source(row)] };
+  });
+  assert.equal(answer.reply.assistant_meta.sources[0].batch_number, 1);
+});
+
+test('a session with no focus omits the field from the prompt', async (t) => {
+  const f = fixture(t, [segment(1, 'أهلاً', 1)]);
+  await f.analyze(1, async (instructions, input) => {
+    assert.match(instructions, /اعمل وفق تخصص المساعد وسياق الجلسة/);
+    assert.equal(Object.hasOwn(input, 'focus'), false);
+    return { memory_updates: [], sources: [], comment: null };
+  });
 });
