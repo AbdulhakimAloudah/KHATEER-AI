@@ -5,6 +5,11 @@ import { ensureSupabaseSession } from './cloud';
 
 const sampleRate = 16000;
 const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+let eventSequence = 0;
+
+function frame(type: string, payload: object = {}) {
+  return JSON.stringify({ ...payload, type, event_id: `khateer_${Date.now()}_${++eventSequence}` });
+}
 
 function encodeAudio(data: ArrayBuffer, rate: number) {
   let bytes = new Uint8Array(data);
@@ -61,11 +66,11 @@ export function useQwenSpeech() {
       const frameSize = Math.round(buffer.sampleRate / 10) * 2;
       for (let offset = 0; offset < buffer.data.byteLength; offset += frameSize) {
         const audio = encodeAudio(buffer.data.slice(offset, offset + frameSize), buffer.sampleRate);
-        const frame = JSON.stringify({ type: 'input_audio_buffer.append', audio });
+        const audioFrame = frame('input_audio_buffer.append', { audio });
         if (run.ready && !run.rotating && run.socket?.readyState === WebSocket.OPEN) {
-          run.socket.send(frame);
+          run.socket.send(audioFrame);
         } else {
-          run.pending.push(frame);
+          run.pending.push(audioFrame);
           if (run.pending.length > 100) run.pending.shift();
         }
       }
@@ -116,8 +121,7 @@ export function useQwenSpeech() {
         });
         run.socket = socket;
         run.timer = setTimeout(() => end(run, connectionError), 15000);
-        socket.onopen = () => socket.send(JSON.stringify({
-          type: 'session.update',
+        socket.onopen = () => socket.send(frame('session.update', {
           session: {
             input_audio_format: 'pcm',
             sample_rate: sampleRate,
@@ -197,7 +201,7 @@ export function useQwenSpeech() {
       run.recording = false;
     }
     clearTimeout(run.timer);
-    if (!run.rotating) run.socket.send(JSON.stringify({ type: 'session.finish' }));
+    if (!run.rotating) run.socket.send(frame('session.finish'));
     run.timer = setTimeout(() => end(run), 5000);
   }
 
