@@ -2,11 +2,11 @@
   "expo": {
     "name": "KHATEER AI",
     "slug": "khateer-ai",
-    "version": "0.3.0",
+    "version": "0.4.0",
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
     "icon": "./assets/khateer-icon.png",
-    "androidNavigationBar": { "backgroundColor": "#303131", "barStyle": "light-content" },
+    "androidNavigationBar": { "backgroundColor": "#323232", "barStyle": "light-content" },
     "plugins": [
       "./plugins/withChinaMavenMirror",
       [
@@ -32,7 +32,7 @@
     },
     "android": {
       "package": "com.khateerai.app",
-      "versionCode": 7,
+      "versionCode": 8,
       "adaptiveIcon": {
         "foregroundImage": "./assets/khateer-icon.png",
         "backgroundColor": "#292a2a"
