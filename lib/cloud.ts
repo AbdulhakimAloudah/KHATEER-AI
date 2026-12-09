@@ -2,6 +2,7 @@ import { supabase } from './supabase';
 import { fetch as expoFetch } from 'expo/fetch';
 import type { KhateerAssistant, KhateerMessage } from './repository';
 import type { AssistantMemory } from './assistantTypes';
+import { readSse } from '../supabase/functions/_shared/sse';
 
 export async function ensureSupabaseSession() {
   const current = await supabase.auth.getSession();
@@ -42,18 +43,56 @@ async function invokeAssistant<T>(payload: object): Promise<T> {
 
 export const analyzeSavedBatch = (sessionId: string, batchNumber: number, assistant: KhateerAssistant) =>
   invokeAssistant<{ memory: AssistantMemory; usage: Record<string, number> }>({ mode: 'analyze_saved', sessionId, batchNumber, assistant });
-export async function askSavedQuestion(sessionId: string, questionId: string, assistant: KhateerAssistant) {
+type SavedAnswerPage = { reply?: KhateerMessage; nextOffset?: number; usage: Record<string, number> };
+
+async function streamAnswerPage(payload: object, onDraft: (text: string) => void): Promise<SavedAnswerPage> {
+  const url = process.env.EXPO_PUBLIC_SUPABASE_URL;
+  const key = process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+  const session = await ensureSupabaseSession();
+  if (!url || !key || !session?.access_token) throw new Error('تعذّر إنشاء اتصال آمن.');
+  const response = await expoFetch(`${url}/functions/v1/assistant`, {
+    method: 'POST',
+    headers: { apikey: key, Authorization: `Bearer ${session.access_token}`, 'Content-Type': 'application/json', Accept: 'text/event-stream, application/json' },
+    body: JSON.stringify({ ...payload, stream: true }),
+  });
+  if (!response.ok) {
+    const body = await response.json().catch(() => null) as { error?: string } | null;
+    throw new Error(body?.error ?? `تعذّر الاتصال بالمساعد (${response.status}).`);
+  }
+  if (!response.headers.get('content-type')?.includes('text/event-stream')) return await response.json() as SavedAnswerPage;
+  if (!response.body) throw new Error('تعذّر بدء بث الإجابة.');
+  const outcome: { page?: SavedAnswerPage } = {};
+  await readSse(response.body, ({ event, data }) => {
+    if (event === 'draft') {
+      const { text } = JSON.parse(data);
+      if (typeof text === 'string') onDraft(text);
+    } else if (event === 'result') {
+      outcome.page = JSON.parse(data) as SavedAnswerPage;
+    } else if (event === 'failure') {
+      throw new Error(JSON.parse(data).error ?? 'تعذّر إكمال إجابة المساعد.');
+    }
+  });
+  if (!outcome.page) throw new Error('انقطع بث الإجابة قبل اكتماله. يمكنك إعادة المحاولة.');
+  return outcome.page;
+}
+
+export async function askSavedQuestion(sessionId: string, questionId: string, assistant: KhateerAssistant, onDraft: (text: string) => void) {
   const key = `khateer.assistant.search.${sessionId}.${questionId}`;
   let searchOffset = Number(localStorage.getItem(key) ?? '0');
   while (true) {
-    const data = await invokeAssistant<{ reply?: KhateerMessage; nextOffset?: number; usage: Record<string, number> }>({
+    const data = await streamAnswerPage({
       mode: 'question_saved', sessionId, questionId, assistant, searchOffset,
-    });
-    if (data.reply) { localStorage.removeItem(key); return { reply: data.reply }; }
+    }, onDraft);
+    if (data.reply?.role === 'assistant' && typeof data.reply.content === 'string'
+      && data.reply.assistant_meta?.reply_to === questionId) {
+      localStorage.removeItem(key);
+      return { reply: data.reply };
+    }
     if (typeof data.nextOffset !== 'number' || !Number.isSafeInteger(data.nextOffset) || data.nextOffset <= searchOffset) {
       throw new Error('تعذّر متابعة البحث في الجلسة.');
     }
     searchOffset = data.nextOffset;
+    onDraft('');
     localStorage.setItem(key, String(searchOffset));
   }
 }

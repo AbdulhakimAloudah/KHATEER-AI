@@ -1,4 +1,6 @@
 import { handleSavedAssistant } from "./session-memory.ts";
+import { readSse } from "../_shared/sse.ts";
+import { answerPreview } from "./answer-preview.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -52,14 +54,18 @@ Deno.serve(async (request) => {
   const context = typeof body.context === "string" ? body.context.trim().slice(0, 3000) : "";
   const profile = assistantContext(body.assistant);
   if (body.mode === "analyze_saved" || body.mode === "question_saved") {
+    const mode = body.mode;
+    const streaming = mode === "question_saved" && body.stream === true;
     const usage = { requests: 0, prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
     const deadline = Date.now() + 95_000;
-    try {
+    const run = async (emitDraft?: (text: string) => void, cancelled?: AbortSignal) => {
       const savedProfile = `${profile}\nالوصف: ${String(body.assistant?.description ?? "").slice(0, 1000)}`;
-      const result = await handleSavedAssistant(request, { ...body, mode: body.mode }, savedProfile, async (instructions, input) => {
+      return await handleSavedAssistant(request, { ...body, mode }, savedProfile, async (instructions, input) => {
         const remaining = deadline - Date.now();
+        if (cancelled?.aborted) throw new Error("انقطع الاتصال بالمساعد.");
         if (remaining <= 0 || usage.requests >= 15) throw new Error("تعذّر إكمال معالجة المساعد ضمن مهلة الطلب.");
         usage.requests += 1;
+        const timeout = AbortSignal.timeout(remaining);
         const response = await fetch("https://api.deepseek.com/chat/completions", {
           method: "POST",
           headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
@@ -67,25 +73,79 @@ Deno.serve(async (request) => {
             model: "deepseek-flash", thinking: { type: "disabled" }, max_tokens: 900,
             response_format: { type: "json_object" },
             messages: [{ role: "system", content: instructions }, { role: "user", content: JSON.stringify(input) }],
+            ...(emitDraft ? { stream: true, stream_options: { include_usage: true } } : {}),
           }),
-          signal: AbortSignal.timeout(remaining),
+          signal: cancelled ? AbortSignal.any([timeout, cancelled]) : timeout,
         });
-        const value = await response.json();
         if (!response.ok) throw new Error("تعذّر الحصول على نتيجة من DeepSeek. حاول مجدداً.");
-        for (const key of ["prompt_tokens", "completion_tokens", "total_tokens"] as const) {
-          if (Number.isFinite(value.usage?.[key])) usage[key] += value.usage[key];
+        const addUsage = (value: Record<string, number> | undefined) => {
+          for (const key of ["prompt_tokens", "completion_tokens", "total_tokens"] as const) {
+            const count = value?.[key];
+            if (typeof count === "number" && Number.isFinite(count)) usage[key] += count;
+          }
+        };
+        let generated = '';
+        let reason: string | undefined;
+        if (emitDraft) {
+          if (!response.body) throw new Error("تعذّر بدء بث الإجابة.");
+          let preview = '';
+          await readSse(response.body, ({ data }) => {
+            if (data === '[DONE]') return;
+            const value = JSON.parse(data);
+            if (value.error) throw new Error("تعذّر بث الرد من DeepSeek.");
+            const choice = value.choices?.[0];
+            if (choice?.finish_reason) reason = choice.finish_reason;
+            if (typeof choice?.delta?.content === 'string') {
+              generated += choice.delta.content;
+              const next = answerPreview(generated);
+              if (next !== preview) { preview = next; emitDraft(next); }
+            }
+            addUsage(value.usage);
+          });
+        } else {
+          const value = await response.json();
+          const choice = value.choices?.[0];
+          reason = choice?.finish_reason;
+          generated = typeof choice?.message?.content === 'string' ? choice.message.content : '';
+          addUsage(value.usage);
         }
-        const choice = value.choices?.[0];
-        if (choice?.finish_reason !== "stop" || typeof choice.message?.content !== "string") {
+        if (reason !== "stop" || !generated) {
           throw new Error("انقطع رد DeepSeek قبل اكتماله. حاول مجدداً.");
         }
-        const parsed: unknown = JSON.parse(choice.message.content);
+        const parsed: unknown = JSON.parse(generated);
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("أعاد المساعد نتيجة غير صالحة.");
         return parsed as Record<string, unknown>;
-      }, usage);
-      return json(200, result);
+      }, usage, emitDraft ? () => emitDraft('') : undefined);
+    };
+    const errorText = (error: unknown) => error instanceof Error ? error.message : "تعذّرت معالجة الجلسة.";
+    if (streaming) {
+      const encoder = new TextEncoder();
+      const abort = new AbortController();
+      let heartbeat: ReturnType<typeof setInterval> | undefined;
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const emit = (event: string, value: unknown) => {
+            if (!abort.signal.aborted) controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(value)}\n\n`));
+          };
+          heartbeat = setInterval(() => {
+            if (!abort.signal.aborted) controller.enqueue(encoder.encode(': working\n\n'));
+          }, 12000);
+          void run((text) => emit('draft', { text }), abort.signal)
+            .then((result) => emit('result', result))
+            .catch((error) => emit('failure', { error: errorText(error), usage }))
+            .finally(() => {
+              clearInterval(heartbeat);
+              if (!abort.signal.aborted) controller.close();
+            });
+        },
+        cancel() { clearInterval(heartbeat); abort.abort(); },
+      });
+      return new Response(stream, { headers: { ...corsHeaders, "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no" } });
+    }
+    try {
+      return json(200, await run());
     } catch (error) {
-      return json(502, { error: error instanceof Error ? error.message : "تعذّرت معالجة الجلسة.", usage });
+      return json(502, { error: errorText(error), usage });
     }
   }
   const history = Array.isArray(body.history)

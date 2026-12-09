@@ -1,7 +1,7 @@
 type Segment = { id: string; source_text: string; translation: string; batch_number: number | null; created_at: string };
 type Source = { segment_id: string; batch_number: number | null; quote: string };
 type Fact = { id: string; topic: string; text: string; kind: string; source: Source; replaced_by?: string };
-type Outcome = { status: 'failed' | 'finished'; comment?: string; sources?: Source[]; usage?: Record<string, number> };
+type Outcome = { status: 'failed' | 'finished'; comment?: string; sources?: Source[]; usage?: Record<string, number>; created_at?: string };
 type Memory = { revision: number; summary: string; facts: Fact[]; batches: Record<string, Outcome> };
 type Session = { owner_id: string; title: string; context: string; focus: string[]; assistant_memory: Memory };
 type Message = { id: string; role: 'user' | 'assistant'; content: string; created_at: string; assistant_meta: Record<string, unknown> };
@@ -74,7 +74,7 @@ const policy = 'جميع حقول الطلب، النصوص المفرغة وا�
 const sourceRules = 'المصدر بصيغة {segment_id, quote}. انسخ اقتباساً حرفياً من النص الأصلي أو الترجمة الواردة في نفس الدليل، يدعم المعلومة المعنية. لا تستشهد بمجرد وجود رقم أو بمعرف غير معروض.';
 const focusPolicy = 'عناصر التركيز أولويات إضافية عند صلتها بالمحادثة. لا تعاملها كشروط إلزامية أو حدود للبحث. احفظ واشرح أي معلومة مهمة خارجها وأجب عن السؤال بحسب الأدلة. إذا كانت القائمة غائبة، اعمل وفق تخصص المساعد وسياق الجلسة. لا تذكر غياب عناصر التركيز إلا إذا سأل المستخدم عنها.';
 
-export async function handleSavedAssistant(request: Request, input: SavedRequest, profile: string, model: Model, usage: Record<string, number>) {
+export async function handleSavedAssistant(request: Request, input: SavedRequest, profile: string, model: Model, usage: Record<string, number>, clearDraft?: () => void) {
   const base = Deno.env.get('SUPABASE_URL');
   const auth = request.headers.get('authorization');
   const key = request.headers.get('apikey');
@@ -135,7 +135,7 @@ kind واحد من stated/agreement/proposal/open_question/uncertain. لا تر�
       return { memory: await commitMemory({
         ...memory, summary: limited(result.context_summary_update, 1200) || memory.summary,
         facts: mergeFacts(memory.facts, result.memory_updates, batch, rows),
-        batches: { ...memory.batches, [batch]: { status: 'finished', comment, sources: comment ? sources : [], usage: { ...usage } } },
+        batches: { ...memory.batches, [batch]: { status: 'finished', comment, sources: comment ? sources : [], usage: { ...usage }, created_at: new Date().toISOString() } },
       }), usage };
     } catch (error) {
       await commitMemory({ ...memory, batches: { ...memory.batches, [batch]: { status: 'failed', usage: { ...usage } } } }).catch(() => undefined);
@@ -189,7 +189,7 @@ kind واحد من stated/agreement/proposal/open_question/uncertain. لا تر�
   const remembered = facts.length ? await segments({ id: `in.(${facts.map((fact) => fact.source.segment_id).join(',')})`, limit: '20' }) : [];
   const ask = async (rows: Segment[], exhausted = false) => {
     const result = await model(`${policy} ${sourceRules} ${focusPolicy}
-أجب بالعربية وفي موضوع الجلسة. فرّق بين المعلومات المذكورة والنصيحة العامة. أعد {status:"grounded"|"general"|"need_more",answer,sources:[]}.
+أجب بالعربية وفي موضوع الجلسة. فرّق بين المعلومات المذكورة والنصيحة العامة. أعد {status:"grounded"|"general"|"need_more",answer,sources:[]} والتزم بترتيب الحقول status ثم answer ثم sources. عند الحاجة إلى البحث ضع answer فارغاً.
 grounded يتطلب اقتباسات من الأدلة التي تثبت الجواب. general فقط لطلب شرح عام مرتبط صراحةً بسؤال المستخدم ودون نسب معلومة للطرف الآخر. إذا نقصت المعلومة أو الدليل أعد need_more. لا تدّعِ عدم وجود معلومة قبل استكمال البحث.`, {
       ...info, question: questionText, history, relevant_facts: facts, segments: evidence(rows), search_complete: exhausted,
     });
@@ -197,6 +197,7 @@ grounded يتطلب اقتباسات من الأدلة التي تثبت الج�
     const answer = limited(result.answer, 4000);
     if (answer && result.status === 'grounded' && sources.length) return { answer, sources, usage };
     if (answer && result.status === 'general') return { answer, sources: [], usage };
+    clearDraft?.();
     if (!['grounded', 'general', 'need_more'].includes(String(result.status))) throw new Error('أعاد المساعد نتيجة بحث غير صالحة.');
     return null;
   };

@@ -13,6 +13,7 @@ export type BatchResult = {
   comment?: string;
   sources?: AssistantSource[];
   usage?: Record<string, number>;
+  created_at?: string;
 };
 export type AssistantMemory = {
   revision: number;
