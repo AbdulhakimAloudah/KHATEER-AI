@@ -1,9 +1,10 @@
+import { setStringAsync } from 'expo-clipboard';
 import { StatusBar } from 'expo-status-bar';
 import { Cairo_400Regular, Cairo_600SemiBold, Cairo_700Bold, useFonts } from '@expo-google-fonts/cairo';
 import { ExpoSpeechRecognitionModule, useSpeechRecognitionEvent } from 'expo-speech-recognition';
 import { Children, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator, Alert, Image, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView,
+  ActivityIndicator, Alert, Animated, Image, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView,
   SafeAreaView, Share, StatusBar as NativeStatusBar, StyleSheet, Text, TextInput, View,
 } from 'react-native';
 import { askSavedQuestion, assistantRequest, ensureSupabaseSession, streamInterpretation } from './lib/cloud';
@@ -16,6 +17,8 @@ import type { AssistantSource } from './lib/assistantTypes';
 import { pointKind, sessionHighlights } from './lib/assistantPresentation';
 import { answerRowKey, reviseUtterance, visibleUtterances, type UtteranceDraft } from './lib/assistantRendering';
 import { useFollowLatest } from './lib/useFollowLatest';
+import { ConversationIcon, ConversationSplit, LatestButton, RecordingButton } from './lib/assistantControls';
+import { conversationFontOffset, fontOptions, readConversationFont, saveConversationFont, type ConversationFont } from './lib/assistantPreferences';
 
 type Screen = 'home' | 'assistants' | 'history' | 'live' | 'assistant' | 'text' | 'newSession' | 'settings' | 'addAssistant';
 type Language = 'ar-SA' | 'zh-CN';
@@ -45,6 +48,7 @@ export default function App() {
   const [fontsLoaded] = useFonts({ Cairo_400Regular, Cairo_600SemiBold, Cairo_700Bold });
   const [screen, setScreen] = useState<Screen>('home');
   const [speechEngine, setSpeechEngine] = useState<SpeechEngine>(() => localStorage.getItem(speechEngineKey) === 'qwen' ? 'qwen' : 'phone');
+  const [conversationFont, setConversationFont] = useState(readConversationFont);
   const qwen = useQwenSpeech();
   const activeEngine = useRef<SpeechEngine | null>(null);
   const speechScreen = useRef<Screen>('home');
@@ -395,10 +399,7 @@ export default function App() {
   const shareSession = async () => {
     if (!currentSession) return;
     const highlights = sessionHighlights(currentSession.assistant_memory, currentSession.summary);
-    const points = highlights.points.map((fact) => {
-      const number = fact.source.batch_number;
-      return `${fact.text}${number ? ` (المصدر ${number})` : ''}`;
-    }).join('\n');
+    const points = highlights.points.map((fact) => fact.text).join('\n');
     const body = [currentSession.title, ...currentSegmentsRef.current.map((item) => `${item.source_text}\n${item.translation}\n${item.explanation}`), highlights.summary, points].filter(Boolean).join('\n\n');
     await Share.share({ message: body });
   };
@@ -425,9 +426,9 @@ export default function App() {
       {screen === 'history' && <HistoryScreen sessions={sessions} onOpen={openSession} onTab={switchTab} />}
       {screen === 'newSession' && <NewSessionScreen assistants={assistants} assistant={assistantChoice} title={sessionTitle} context={sessionContext} source={sourceLanguage} target={targetLanguage} focus={focus} busy={busy} onBack={() => setScreen('assistants')} onAssistant={setAssistantChoice} onTitle={setSessionTitle} onContext={setSessionContext} onSource={setSourceLanguage} onTarget={setTargetLanguage} onFocus={setFocus} onBegin={beginSession} />}
       {screen === 'live' && <LiveScreen source={sourceLanguage} target={targetLanguage} draft={draft} translation={translation} busy={busy} listening={listening} starting={recognitionStarting} error={recognitionError} onBack={() => leaveSpeech('home')} onPick={setLanguagePicker} onSwap={() => { setSourceLanguage(targetLanguage); setTargetLanguage(sourceLanguage); }} onMic={() => void startListening()} onStop={stopListening} />}
-      {screen === 'assistant' && <AssistantConversation key={currentSession?.id} session={currentSession} assistant={selectedAssistant} segments={segments} messages={messages} draft={assistantDraft} question={question} answering={answering} answeringQuestionId={currentSession ? inFlightQuestions.current.get(currentSession.id) : undefined} answerDraft={answerDraft} summaryPending={summaryPending} analysisError={analysisError} listening={listening} starting={recognitionStarting} error={recognitionError} onBack={() => leaveSpeech('history')} onStop={stopListening} onMic={() => void startListening((currentSession?.source_language as Language | undefined) ?? sourceLanguage)} onQuestion={setQuestion} onAsk={askAssistant} onRetryQuestion={(message) => { if (currentSession) void answerQuestion(currentSession, message); }} onRetryAnalysis={() => { if (currentSession) { setAnalysisError(''); batches.retry(currentSession.id, selectedAssistant); } }} onSummary={() => void summarize()} onShare={() => void shareSession()} />}
+      {screen === 'assistant' && <AssistantConversation key={currentSession?.id} session={currentSession} assistant={selectedAssistant} segments={segments} messages={messages} draft={assistantDraft} font={conversationFont} question={question} answering={answering} answeringQuestionId={currentSession ? inFlightQuestions.current.get(currentSession.id) : undefined} answerDraft={answerDraft} summaryPending={summaryPending} analysisError={analysisError} listening={listening} starting={recognitionStarting} error={recognitionError} onBack={() => leaveSpeech('history')} onStop={stopListening} onMic={() => void startListening((currentSession?.source_language as Language | undefined) ?? sourceLanguage)} onQuestion={setQuestion} onAsk={askAssistant} onRetryQuestion={(message) => { if (currentSession) void answerQuestion(currentSession, message); }} onRetryAnalysis={() => { if (currentSession) { setAnalysisError(''); batches.retry(currentSession.id, selectedAssistant); } }} onSummary={() => void summarize()} onShare={() => void shareSession()} />}
       {screen === 'text' && <TextTranslationScreen source={sourceLanguage} target={targetLanguage} text={manualText} result={manualTranslation} busy={busy} listening={listening} starting={recognitionStarting} error={recognitionError} onBack={() => leaveSpeech('home')} onSource={setSourceLanguage} onTarget={setTargetLanguage} onSwap={() => { setSourceLanguage(targetLanguage); setTargetLanguage(sourceLanguage); }} onText={setManualText} onTranslate={() => void translateManual()} onMic={() => void startListening(sourceLanguage)} />}
-      {screen === 'settings' && <SettingsScreen engine={speechEngine} onEngineChange={(engine) => { localStorage.setItem(speechEngineKey, engine); setSpeechEngine(engine); }} onBack={() => setScreen('home')} onReset={() => Alert.alert('حذف الجلسات', 'لا يوجد خيار حذف تلقائي؛ الجلسات محفوظة في حسابك الخاص.')} />}
+      {screen === 'settings' && <SettingsScreen font={conversationFont} onFontChange={(font) => { saveConversationFont(font); setConversationFont(font); }} engine={speechEngine} onEngineChange={(engine) => { localStorage.setItem(speechEngineKey, engine); setSpeechEngine(engine); }} onBack={() => setScreen('home')} onReset={() => Alert.alert('حذف الجلسات', 'لا يوجد خيار حذف تلقائي؛ الجلسات محفوظة في حسابك الخاص.')} />}
       {screen === 'addAssistant' && <AddAssistantScreen name={newName} description={newDescription} duties={newDuties} skills={newSkills} onBack={() => setScreen('assistants')} onName={setNewName} onDescription={setNewDescription} onDuties={setNewDuties} onSkills={setNewSkills} onSave={() => void saveCustomAssistant()} />}
       {languagePicker && <LanguagePicker value={languagePicker === 'source' ? sourceLanguage : targetLanguage} onClose={() => setLanguagePicker(null)} onChoose={(value) => { languagePicker === 'source' ? setSourceLanguage(value) : setTargetLanguage(value); setLanguagePicker(null); }} />}
     </SafeAreaView>
@@ -486,37 +487,50 @@ function LiveScreen({ source, target, draft, translation, busy, listening, start
   return <View style={styles.standalone}><AppHeader title="الترجمة المباشرة" onBack={onBack} /><View style={styles.languageRow}><Pressable style={styles.languageButton} onPress={() => onPick('target')} disabled={listening || starting}><Text style={styles.languageLabel}>{languageName(target)}⌄</Text></Pressable><Pressable style={styles.swapButton} onPress={onSwap}><Text style={styles.swapGlyph}>←</Text></Pressable><Pressable style={styles.languageButton} onPress={() => onPick('source')} disabled={listening || starting}><Text style={styles.languageLabel}>{languageName(source)}⌄</Text></Pressable></View><View style={styles.liveCard}><ScrollView><Text style={styles.liveSource}>{draft || (listening ? 'أستمع إليك…' : 'تحدث ليظهر الكلام هنا…')}</Text>{translation ? <Text style={styles.liveTranslation}>{translation}</Text> : busy ? <Text style={styles.helperText}>جارٍ ترجمة العبارة…</Text> : null}</ScrollView></View><Text style={styles.micHint}>{error || 'اضغط للتحدث'}</Text><Pressable onPress={listening ? onStop : onMic} disabled={starting} style={[styles.micLarge, listening && styles.micListening]}><Text style={styles.micLargeGlyph}>{starting ? '…' : listening ? '■' : '♩'}</Text></Pressable></View>;
 }
 const AssistantUtterance = memo(function AssistantUtterance({
-  id, text, translation, partial, highlighted, sourceLanguage, targetLanguage, onPosition,
+  id, text, translation, partial, highlightOpacity, sourceLanguage, targetLanguage, onPosition, onCopy, fontOffset,
 }: {
-  id: string; text: string; translation: string; partial: boolean; highlighted: boolean;
+  id: string; text: string; translation: string; partial: boolean; highlightOpacity?: Animated.Value;
+  onCopy: (text: string) => void; fontOffset: number;
   sourceLanguage?: string; targetLanguage?: string; onPosition: (id: string, y: number) => void;
 }) {
   return <View collapsable={false} onLayout={({ nativeEvent }) => onPosition(id, nativeEvent.layout.y)}
-    style={[styles.assistantUtterance, highlighted && styles.highlightedSegment]}>
-    <Text style={[styles.assistantOriginal, partial && styles.assistantPartial,
-      sourceLanguage === 'zh-CN' ? styles.assistantChinese : styles.assistantArabic]}>{text}</Text>
-    {!!translation && <Text style={[styles.assistantSegmentTranslation,
-      targetLanguage === 'zh-CN' ? styles.assistantChinese : styles.assistantArabic]}>{translation}</Text>}
+    style={styles.assistantUtterance}>
+    {highlightOpacity && <Animated.View pointerEvents="none" style={[styles.highlightedSegment, { opacity: highlightOpacity }]} />}
+    <Text onLongPress={() => onCopy(text)} style={[styles.assistantOriginal, partial && styles.assistantPartial,
+      sourceLanguage === 'zh-CN' ? styles.assistantChinese : styles.assistantArabic,
+      { fontSize: 14 + fontOffset, lineHeight: 22 + fontOffset }]}>{text}</Text>
+    {!!translation && <Text onLongPress={() => onCopy(translation)} style={[styles.assistantSegmentTranslation,
+      targetLanguage === 'zh-CN' ? styles.assistantChinese : styles.assistantArabic,
+      { fontSize: 18 + fontOffset, lineHeight: 28 + fontOffset }]}>{translation}</Text>}
   </View>;
 });
 
 type AssistantConversationProps = {
   session: KhateerSession | null; assistant: KhateerAssistant; segments: KhateerSegment[]; messages: KhateerMessage[];
-  draft: UtteranceDraft | null; question: string; answering: boolean; answeringQuestionId?: string; answerDraft: string; summaryPending: boolean; analysisError: string;
+  draft: UtteranceDraft | null; font: ConversationFont; question: string; answering: boolean; answeringQuestionId?: string; answerDraft: string; summaryPending: boolean; analysisError: string;
   listening: boolean; starting: boolean; error: string; onBack: () => void; onMic: () => void; onStop: () => void;
   onQuestion: (text: string) => void; onAsk: () => void; onRetryQuestion: (message: KhateerMessage) => void;
   onRetryAnalysis: () => void; onSummary: () => void; onShare: () => void;
 };
 
 function AssistantConversation({
-  session, assistant, segments, messages, draft, question, answering, answeringQuestionId, answerDraft, summaryPending, analysisError,
+  session, assistant, segments, messages, draft, font, question, answering, answeringQuestionId, answerDraft, summaryPending, analysisError,
   listening, starting, error, onBack, onMic, onStop, onQuestion, onAsk, onRetryQuestion, onRetryAnalysis, onSummary, onShare,
 }: AssistantConversationProps) {
   const transcript = useFollowLatest();
   const conversation = useFollowLatest();
   const [highlightsOpen, setHighlightsOpen] = useState(false);
   const [highlight, setHighlight] = useState<string | null>(null);
-  const highlightTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const [highlightOpacity] = useState(() => new Animated.Value(0));
+  const highlightAnimation = useRef<Animated.CompositeAnimation | null>(null);
+  const [sourceChoices, setSourceChoices] = useState<AssistantSource[] | null>(null);
+  const [copyNotice, setCopyNotice] = useState('');
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const copyActive = useRef(true);
+  const [inputHeight, setInputHeight] = useState(40);
+  const fontOffset = conversationFontOffset(font);
+  const chatSize = { fontSize: 16 + fontOffset, lineHeight: 26 + fontOffset };
+
   const segmentPositions = useRef(new Map<string, number>());
   const pendingJump = useRef<string | null>(null);
   const rows = useMemo(() => visibleUtterances(segments, draft), [segments, draft]);
@@ -542,47 +556,68 @@ function AssistantConversation({
     key: answerRowKey(answeringQuestionId), text: answerDraft, sources: [], date: '', message: undefined,
   }] : items;
 
-  useEffect(() => () => clearTimeout(highlightTimer.current), []);
+  useEffect(() => {
+    copyActive.current = true;
+    return () => {
+      copyActive.current = false;
+      clearTimeout(copyTimer.current);
+      highlightAnimation.current?.stop();
+    };
+  }, []);
 
-  const jumpTo = useRef(transcript.jumpTo);
-  jumpTo.current = transcript.jumpTo;
+  const copy = useCallback(async (text: string) => {
+    const copied = await setStringAsync(text, { android: { isSensitive: true } }).catch(() => false);
+    if (!copyActive.current) return;
+    clearTimeout(copyTimer.current);
+    setCopyNotice(copied ? 'تم النسخ' : 'تعذّر النسخ');
+    copyTimer.current = setTimeout(() => setCopyNotice(''), 1500);
+  }, []);
+
+  const { jumpTo } = transcript;
   const finishJump = useCallback(() => {
     const id = pendingJump.current;
     if (!id) return;
     const y = segmentPositions.current.get(id);
     if (y === undefined) return;
     pendingJump.current = null;
-    jumpTo.current(y);
-    clearTimeout(highlightTimer.current);
+    jumpTo(y);
+    highlightAnimation.current?.stop();
+    highlightOpacity.setValue(1);
     setHighlight(id);
-    highlightTimer.current = setTimeout(() => setHighlight(null), 2300);
-  }, []);
+    const animation = Animated.timing(highlightOpacity, { toValue: 0, delay: 850, duration: 850, useNativeDriver: true, isInteraction: false });
+    highlightAnimation.current = animation;
+    animation.start(({ finished }) => { if (finished) setHighlight(null); });
+  }, [highlightOpacity, jumpTo]);
   const onPosition = useCallback((id: string, y: number) => {
     segmentPositions.current.set(id, y);
     finishJump();
   }, [finishJump]);
   const openSource = (source: AssistantSource) => {
-    if (!byId.has(source.segment_id)) return;
+    setSourceChoices(null);
     setHighlightsOpen(false);
     pendingJump.current = source.segment_id;
     finishJump();
   };
   const sourcesView = (sources: AssistantSource[]) => {
-    const unique = [...new Map(sources.map((source) => [source.segment_id, source])).values()];
-    if (!unique.length) return null;
-    return <View style={styles.assistantSources}>{unique.map((source) => {
-      const segment = byId.get(source.segment_id);
-      const label = unique.length > 1 && source.quote ? source.quote : 'النص الأصلي';
-      return <Pressable key={source.segment_id} accessibilityRole="button"
-        accessibilityLabel={label + '، ' + source.quote} disabled={!segment} onPress={() => openSource(source)}
-        style={styles.assistantSourceChip}>
-        <Text numberOfLines={1} style={styles.assistantSourceText}>{label}</Text>
-      </Pressable>;
-    })}</View>;
+    const available = [...new Map(sources.filter((source) => byId.has(source.segment_id))
+      .map((source) => [source.segment_id, source])).values()];
+    if (!available.length) return null;
+    const multiple = available.length > 1;
+    return <Pressable accessibilityRole="button" accessibilityLabel={multiple ? 'اختيار المصدر' : 'الانتقال إلى المصدر'} hitSlop={5}
+      onPress={() => multiple ? setSourceChoices(available) : openSource(available[0])} style={styles.sourceIconButton}>
+      <ConversationIcon name="link" />
+    </Pressable>;
   };
+  const closeOverlay = () => {
+    if (sourceChoices) setSourceChoices(null);
+    else setHighlightsOpen(false);
+  };
+  const copyFeedback = copyNotice ? <View pointerEvents="none" style={styles.copyNotice}>
+    <Text accessibilityLiveRegion="polite" style={styles.actionChipText}>{copyNotice}</Text>
+  </View> : null;
 
   return (
-    <KeyboardAvoidingView style={[styles.standalone, styles.assistantSurface]} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+    <KeyboardAvoidingView style={[styles.standalone, styles.assistantSurface]} behavior={Platform.OS === 'web' ? undefined : 'padding'}>
       <View style={styles.assistantHeader}>
         <Pressable accessibilityRole="button" accessibilityLabel="رجوع" onPress={onBack} style={styles.back}>
           <Text style={styles.backText}>‹</Text>
@@ -592,51 +627,42 @@ function AssistantConversation({
           <Text numberOfLines={1} style={styles.assistantSecondary}>{assistant.name}</Text>
         </View>
       </View>
-      <View style={styles.assistantPanels}>
-        <View style={styles.assistantPanel}>
-          <ScrollView {...transcript.scrollProps} style={styles.assistantScroll} keyboardShouldPersistTaps="handled" removeClippedSubviews={false}>
-            {rows.map((row) => <AssistantUtterance key={row.id} {...row} highlighted={highlight === row.id}
-              sourceLanguage={session?.source_language} targetLanguage={session?.target_language} onPosition={onPosition} />)}
-            {!rows.length && <Text style={styles.assistantSecondary}>ابدأ التحدث لعرض النص هنا.</Text>}
-          </ScrollView>
-          <View style={styles.assistantMicRow}>
-            {!transcript.atLatest && <Pressable accessibilityRole="button" onPress={transcript.returnToLatest} style={styles.assistantSourceChip}>
-              <Text style={styles.assistantSourceText}>العودة إلى أحدث ترجمة</Text>
-            </Pressable>}
-            <Pressable accessibilityRole="button" accessibilityLabel={listening ? 'إيقاف الاستماع' : 'بدء الاستماع'}
-              onPress={listening ? onStop : onMic} disabled={starting} style={[styles.micSmall, listening && styles.micListening]}>
-              <Text style={styles.micSmallGlyph}>{starting ? '…' : listening ? '■' : '♩'}</Text>
-            </Pressable>
-          </View>
+      <ConversationSplit transcript={<>
+        <ScrollView {...transcript.scrollProps} style={styles.assistantScroll} keyboardShouldPersistTaps="always" removeClippedSubviews={false}>
+          {rows.map((row) => <AssistantUtterance key={row.id} {...row} highlightOpacity={highlight === row.id ? highlightOpacity : undefined}
+            sourceLanguage={session?.source_language} targetLanguage={session?.target_language}
+            onPosition={onPosition} onCopy={copy} fontOffset={fontOffset} />)}
+          {!rows.length && <Text style={styles.assistantSecondary}>ابدأ التحدث لعرض النص هنا.</Text>}
+        </ScrollView>
+        <View>
+          <RecordingButton listening={listening} starting={starting} onMic={onMic} onStop={onStop} />
+          <LatestButton visible={!transcript.atLatest} label="العودة إلى أحدث ترجمة" onPress={transcript.returnToLatest} />
         </View>
-        <View style={styles.assistantDivider} />
-        <View style={styles.assistantPanel}>
-          <ScrollView {...conversation.scrollProps} style={styles.assistantScroll} keyboardShouldPersistTaps="handled">
-            {turns.map((item) => {
-              const userMessage = item.message?.role === 'user' ? item.message : undefined;
-              return <View key={item.key} style={styles.assistantTurn}>
-                {!!userMessage && <Text style={styles.assistantSecondary}>أنت</Text>}
-                <Text style={[styles.chatText, !item.text && styles.assistantWaiting]}>
-                  {item.text || 'جارٍ إعداد الإجابة…'}
-                </Text>
-                {sourcesView(item.sources)}
-                {!answering && userMessage?.assistant_meta?.version === 1 && !answered.has(userMessage.id) &&
-                  <Pressable accessibilityRole="button" style={styles.assistantSourceChip} onPress={() => onRetryQuestion(userMessage)}>
-                    <Text style={styles.assistantSourceText}>إعادة المحاولة</Text>
-                  </Pressable>}
-              </View>;
-            })}
-            {!!analysisError && <Pressable accessibilityRole="button" style={styles.assistantSourceChip} onPress={onRetryAnalysis}>
-              <Text style={styles.assistantSourceText}>{analysisError} · إعادة المحاولة</Text>
-            </Pressable>}
-            {!turns.length && !answering && !analysisError &&
-              <Text style={styles.chatText}>ستظهر تعليقات المساعد هنا عندما توجد معلومة تستحق التوضيح.</Text>}
-          </ScrollView>
-          {!conversation.atLatest && <Pressable accessibilityRole="button" onPress={conversation.returnToLatest} style={styles.assistantSourceChip}>
-            <Text style={styles.assistantSourceText}>العودة إلى أحدث الرسائل</Text>
+      </>} assistant={<>
+        <ScrollView {...conversation.scrollProps} style={styles.assistantScroll} contentContainerStyle={styles.chatScrollContent} keyboardShouldPersistTaps="always">
+          {turns.map((item) => {
+            const userMessage = item.message?.role === 'user' ? item.message : undefined;
+            return <View key={item.key} style={styles.assistantTurn}>
+              {!!userMessage && <Text style={styles.assistantSecondary}>أنت</Text>}
+              <Text onLongPress={item.text ? () => void copy(item.text) : undefined}
+                style={[styles.chatText, chatSize, userMessage && styles.userQuestion, !item.text && styles.assistantWaiting]}>
+                {item.text || 'جارٍ إعداد الإجابة…'}
+              </Text>
+              {sourcesView(item.sources)}
+              {!answering && userMessage?.assistant_meta?.version === 1 && !answered.has(userMessage.id) &&
+                <Pressable accessibilityRole="button" style={styles.assistantSourceChip} onPress={() => onRetryQuestion(userMessage)}>
+                  <Text style={styles.assistantSourceText}>إعادة المحاولة</Text>
+                </Pressable>}
+            </View>;
+          })}
+          {!!analysisError && <Pressable accessibilityRole="button" style={styles.assistantSourceChip} onPress={onRetryAnalysis}>
+            <Text style={styles.assistantSourceText}>{analysisError} · إعادة المحاولة</Text>
           </Pressable>}
-        </View>
-      </View>
+          {!turns.length && !answering && !analysisError &&
+            <Text style={[styles.chatText, chatSize]}>ستظهر تعليقات المساعد هنا عندما توجد معلومة تستحق التوضيح.</Text>}
+        </ScrollView>
+        <LatestButton visible={!conversation.atLatest} label="العودة إلى أحدث الرسائل" onPress={conversation.returnToLatest} />
+      </>} />
       {!!error && <Text style={styles.errorText}>{error}</Text>}
       <View style={styles.actionRow}>
         <Pressable style={styles.actionChip} onPress={onShare}><Text style={styles.actionChipText}>إرسال للمشاركة</Text></Pressable>
@@ -645,30 +671,49 @@ function AssistantConversation({
         </Pressable>
       </View>
       <View style={styles.composer}>
-        <TextInput value={question} onChangeText={onQuestion} onSubmitEditing={onAsk} placeholder="اكتب هنا …"
-          placeholderTextColor={C.muted} style={styles.composerInput} returnKeyType="send" />
+        <TextInput value={question} onChangeText={onQuestion} placeholder="اكتب سؤالك…" accessibilityLabel="سؤال المساعد"
+          multiline submitBehavior="newline" textAlignVertical="top" placeholderTextColor={C.muted}
+          onContentSizeChange={({ nativeEvent }) => setInputHeight(Math.max(40, Math.min(86, Math.ceil(nativeEvent.contentSize.height))))}
+          style={[styles.composerInput, { height: inputHeight }]} />
         <Pressable accessibilityRole="button" accessibilityLabel="إرسال السؤال" onPress={onAsk}
-          disabled={answering || !question.trim()} style={styles.sendCircle}><Text style={styles.sendGlyph}>➤</Text></Pressable>
+          disabled={answering || !question.trim()} style={[styles.sendCircle, (answering || !question.trim()) && styles.sendDisabled]}>
+          <ConversationIcon name="up" color={C.ink} />
+        </Pressable>
       </View>
-      <Modal visible={highlightsOpen} transparent animationType="fade" onRequestClose={() => setHighlightsOpen(false)}>
+      {copyFeedback}
+      <Modal visible={highlightsOpen || sourceChoices !== null} transparent animationType="fade" onRequestClose={closeOverlay}>
         <View style={styles.highlightsBackdrop}>
           <View style={styles.highlightsCard}>
-            <Text style={styles.sectionLabel}>أهم النقاط السابقة</Text>
+            <Text style={styles.sectionLabel}>{sourceChoices ? 'اختر المصدر' : 'أهم النقاط السابقة'}</Text>
             <ScrollView style={styles.highlightsScroll} keyboardShouldPersistTaps="handled">
-              {!!highlights.summary && <Text style={styles.chatText}>{highlights.summary}</Text>}
-              {highlights.points.map((point) => <View key={point.id} style={styles.assistantTurn}>
-                <Text style={styles.assistantSecondary}>{pointKind[point.kind]}{point.updated ? ' · أحدث معلومة' : ''}</Text>
-                <Text style={styles.chatText}>{point.text}</Text>
-                {sourcesView([point.source])}
-              </View>)}
-              {!highlights.summary && !highlights.points.length && <Text style={styles.chatText}>
-                {summaryPending ? 'جارٍ إعداد ملخص الجلسة…' : 'لا توجد نقاط محفوظة بعد.'}
-              </Text>}
+              {sourceChoices ? sourceChoices.map((source) => {
+                const segment = byId.get(source.segment_id);
+                if (!segment) return null;
+                const snippet = source.quote || segment.source_text;
+                return <Pressable key={source.segment_id} accessibilityRole="button" onPress={() => openSource(source)} style={styles.sourceChoice}>
+                  <ConversationIcon name="link" />
+                  <View style={styles.sourceChoiceText}>
+                    <Text numberOfLines={2} style={[styles.chatText, chatSize, session?.source_language === 'zh-CN' ? styles.assistantChinese : styles.assistantArabic]}>{snippet}</Text>
+                    {!!segment.translation && <Text numberOfLines={2} style={[styles.assistantSecondary, session?.target_language === 'zh-CN' ? styles.assistantChinese : styles.assistantArabic]}>{segment.translation}</Text>}
+                  </View>
+                </Pressable>;
+              }) : <>
+                {!!highlights.summary && <Text onLongPress={() => void copy(highlights.summary)} style={[styles.chatText, chatSize]}>{highlights.summary}</Text>}
+                {highlights.points.map((point) => <View key={point.id} style={styles.assistantTurn}>
+                  <Text style={styles.assistantSecondary}>{pointKind[point.kind]}{point.updated ? ' · أحدث معلومة' : ''}</Text>
+                  <Text onLongPress={() => void copy(point.text)} style={[styles.chatText, chatSize]}>{point.text}</Text>
+                  {sourcesView([point.source])}
+                </View>)}
+                {!highlights.summary && !highlights.points.length && <Text style={[styles.chatText, chatSize]}>
+                  {summaryPending ? 'جارٍ إعداد ملخص الجلسة…' : 'لا توجد نقاط محفوظة بعد.'}
+                </Text>}
+              </>}
             </ScrollView>
-            <Pressable accessibilityRole="button" style={styles.assistantSourceChip} onPress={() => setHighlightsOpen(false)}>
+            <Pressable accessibilityRole="button" style={styles.assistantSourceChip} onPress={closeOverlay}>
               <Text style={styles.assistantSourceText}>إغلاق</Text>
             </Pressable>
           </View>
+          {copyFeedback}
         </View>
       </Modal>
     </KeyboardAvoidingView>
@@ -757,7 +802,8 @@ function NewSessionScreen({ assistants, assistant, title, context, source, targe
 function AddAssistantScreen({ name, description, duties, skills, onBack, onName, onDescription, onDuties, onSkills, onSave }: { name: string; description: string; duties: string; skills: string; onBack: () => void; onName: (s: string) => void; onDescription: (s: string) => void; onDuties: (s: string) => void; onSkills: (s: string) => void; onSave: () => void }) {
   return <KeyboardAvoidingView style={styles.standalone} behavior={Platform.OS === 'ios' ? 'padding' : undefined}><AppHeader title="إضافة مساعد" onBack={onBack} /><ScrollView contentContainerStyle={styles.formContent} keyboardShouldPersistTaps="handled"><Field label="اسم المساعد *" value={name} onChange={onName} placeholder="مثال: مساعد المعارض" /><Field label="وصفه الوظيفي" value={description} onChange={onDescription} placeholder="ما خبرة هذا المساعد؟" /><Field label="ماذا يفعل؟" value={duties} onChange={onDuties} multiline placeholder="اكتب تعليماته ومهامه" /><Field label="المهارات (افصل بينها بفاصلة)" value={skills} onChange={onSkills} placeholder="التفاوض، الأسعار، الشحن" /><Pressable onPress={onSave} style={styles.primaryButton}><Text style={styles.primaryText}>حفظ المساعد</Text></Pressable></ScrollView></KeyboardAvoidingView>;
 }
-function SettingsScreen({ engine, onEngineChange, onBack, onReset }: {
+function SettingsScreen({ engine, onEngineChange, font, onFontChange, onBack, onReset }: {
+  font: ConversationFont; onFontChange: (font: ConversationFont) => void;
   engine: SpeechEngine; onEngineChange: (engine: SpeechEngine) => void; onBack: () => void; onReset: () => void;
 }) {
   const options = [
@@ -777,6 +823,14 @@ function SettingsScreen({ engine, onEngineChange, onBack, onReset }: {
           onPress={() => onEngineChange(value)}
         ><Text style={styles.choiceText}>{engine === value ? '✓  ' : ''}{label}</Text></Pressable>)}
         {engine === 'qwen' && <Text style={styles.settingsText}>يُرسل الصوت إلى Alibaba Cloud أثناء تشغيل الميكروفون. يتطلب الإنترنت.</Text>}
+        <Text style={styles.sectionLabel}>حجم خط المحادثة</Text>
+        <View style={styles.conversationFontOptions} accessibilityRole="radiogroup">
+          {fontOptions.map(({ id, label }) => <Pressable key={id} accessibilityRole="radio"
+            accessibilityState={{ checked: font === id }} onPress={() => onFontChange(id)}
+            style={[styles.modalOption, styles.conversationFontOption, font === id && styles.selectedChoice]}>
+            <Text style={styles.choiceText}>{label}</Text>
+          </Pressable>)}
+        </View>
         <Text style={styles.settingsText}>حفظ الجلسات والمساعدين: Supabase</Text>
         <Text style={styles.settingsText}>الصور: ستتوفر لاحقاً</Text>
         <Pressable style={styles.actionChip} onPress={onReset}><Text style={styles.actionChipText}>إدارة البيانات المحفوظة</Text></Pressable>
@@ -805,11 +859,8 @@ const styles = StyleSheet.create({
   assistantTitle: { color: '#F5F5F5', textAlign: 'right', fontFamily: 'Cairo_700Bold', fontSize: 19 },
   assistantSecondary: { color: '#B7B7B7', textAlign: 'right', fontFamily: 'Cairo_400Regular', fontSize: 12 },
   assistantScroll: { flex: 1, minHeight: 0 },
-  assistantPanels: { flex: 1, minHeight: 0, gap: 8 },
-  assistantPanel: { flex: 1, minHeight: 0 },
-  assistantDivider: { height: StyleSheet.hairlineWidth, backgroundColor: '#5A5A5A' },
   assistantUtterance: { marginBottom: 16, gap: 4 },
-  highlightedSegment: { backgroundColor: '#FFBE6026' },
+  highlightedSegment: { ...StyleSheet.absoluteFill, backgroundColor: '#FFBE6026', borderRadius: 5 },
   assistantOriginal: { color: '#FFBE60', fontSize: 14, lineHeight: 22 },
   assistantPartial: { color: '#C5995B' },
   assistantSegmentTranslation: { color: '#F5F5F5', fontSize: 18, lineHeight: 28 },
@@ -817,18 +868,30 @@ const styles = StyleSheet.create({
   assistantChinese: { textAlign: 'left', writingDirection: 'ltr' },
   assistantTurn: { marginBottom: 16 },
   chatText: { color: '#F5F5F5', textAlign: 'right', fontFamily: 'Cairo_400Regular', fontSize: 16, lineHeight: 26 },
+  userQuestion: { color: '#FFD394', fontFamily: 'Cairo_600SemiBold' },
   assistantWaiting: { color: '#B7B7B7' },
-  assistantSources: { alignItems: 'flex-end' },
+  chatScrollContent: { paddingBottom: 35 },
+  sourceIconButton: { alignSelf: 'flex-end', width: 36, height: 35, alignItems: 'center', justifyContent: 'center' },
+  sourceChoice: { flexDirection: 'row-reverse', alignItems: 'center', gap: 10, minHeight: 50, paddingVertical: 7, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: '#66615e' },
+  sourceChoiceText: { flex: 1, minWidth: 0 },
+  copyNotice: { position: 'absolute', bottom: 80, alignSelf: 'center', paddingVertical: 7, paddingHorizontal: 16, borderRadius: 16, backgroundColor: '#484848' },
+  conversationFontOptions: { flexDirection: 'row-reverse', flexWrap: 'wrap', alignSelf: 'stretch', gap: 7 },
+  conversationFontOption: { minWidth: '46%', flexGrow: 1, alignItems: 'center', borderWidth: 2, borderColor: 'transparent' },
   assistantSourceChip: { alignSelf: 'flex-end', maxWidth: '100%', paddingVertical: 4 },
   assistantSourceText: { color: C.amber, textAlign: 'right', fontFamily: 'Cairo_600SemiBold', fontSize: 12 },
-  assistantMicRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 },
   highlightsBackdrop: { flex: 1, justifyContent: 'center', backgroundColor: '#0009', padding: 18 },
   highlightsCard: { maxHeight: '82%', backgroundColor: C.cardAlt, borderRadius: 24, padding: 15 },
   highlightsScroll: { flexGrow: 0, flexShrink: 1 },
   sectionLabel: { color: C.amber, textAlign: 'right', fontFamily: 'Cairo_600SemiBold', fontSize: 14, marginBottom: 8 },
-  micSmall: { width: 46, height: 46, borderRadius: 23, backgroundColor: C.amber, alignItems: 'center', justifyContent: 'center', alignSelf: 'center', marginTop: 12 },
   micSmallGlyph: { color: C.ink, fontSize: 22 },
-  actionRow: { flexDirection: 'row', gap: 9, marginTop: 8 }, actionChip: { flex: 1, minHeight: 40, borderRadius: 14, backgroundColor: '#454241', alignItems: 'center', justifyContent: 'center', paddingHorizontal: 8 }, actionChipText: { color: C.pale, fontFamily: 'Cairo_600SemiBold', fontSize: 12, textAlign: 'center' }, composer: { minHeight: 58, borderRadius: 29, backgroundColor: C.card, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 8, marginTop: 9 }, composerInput: { flex: 1, color: C.pale, textAlign: 'right', paddingHorizontal: 12, fontFamily: 'Cairo_400Regular', fontSize: 14, maxHeight: 90 }, sendCircle: { width: 44, height: 44, borderRadius: 22, backgroundColor: C.amber, alignItems: 'center', justifyContent: 'center' }, sendGlyph: { color: C.ink, fontSize: 23 }, errorText: { color: '#ff8d7b', fontSize: 12, textAlign: 'right', fontFamily: 'Cairo_400Regular' },
+  actionRow: { flexDirection: 'row', gap: 9, marginTop: 5 },
+  actionChip: { flex: 1, minHeight: 37, borderRadius: 13, backgroundColor: '#454241', alignItems: 'center', justifyContent: 'center', paddingHorizontal: 8 },
+  actionChipText: { color: C.pale, fontFamily: 'Cairo_600SemiBold', fontSize: 12, textAlign: 'center' },
+  composer: { minHeight: 50, borderRadius: 24, backgroundColor: '#3D3D3D', borderWidth: StyleSheet.hairlineWidth, borderColor: '#65615C', flexDirection: 'row', alignItems: 'flex-end', paddingHorizontal: 6, paddingVertical: 4, marginTop: 7 },
+  composerInput: { flex: 1, color: C.pale, textAlign: 'right', writingDirection: 'rtl', paddingHorizontal: 11, paddingTop: 6, paddingBottom: 6, fontFamily: 'Cairo_400Regular', fontSize: 14, lineHeight: 22 },
+  sendCircle: { width: 40, height: 40, borderRadius: 20, backgroundColor: C.amber, alignItems: 'center', justifyContent: 'center' },
+  sendDisabled: { opacity: 0.42 },
+  errorText: { color: '#ff8d7b', fontSize: 12, textAlign: 'right', fontFamily: 'Cairo_400Regular' },
   textCard: { flex: 1, borderRadius: 28, backgroundColor: C.card, padding: 18 }, textInput: { flex: 1, color: C.pale, textAlign: 'right', fontFamily: 'Cairo_400Regular', fontSize: 20, lineHeight: 32 }, textMic: { width: 42, height: 42, borderRadius: 21, backgroundColor: C.amber, alignItems: 'center', justifyContent: 'center', alignSelf: 'flex-start' }, textResult: { maxHeight: 180, backgroundColor: C.cardAlt, borderRadius: 18, padding: 14, marginTop: 10 }, primaryButton: { backgroundColor: C.amber, borderRadius: 15, minHeight: 48, alignItems: 'center', justifyContent: 'center', marginTop: 13 }, primaryText: { color: C.ink, fontFamily: 'Cairo_700Bold', fontSize: 16 },
   formContent: { paddingBottom: 18 }, fieldWrap: { marginBottom: 15 }, fieldLabel: { color: C.pale, fontFamily: 'Cairo_700Bold', fontSize: 15, textAlign: 'right', marginBottom: 5 }, fieldInput: { minHeight: 48, borderRadius: 14, borderWidth: 1, borderColor: '#6b6663', backgroundColor: C.cardAlt, paddingHorizontal: 14, color: C.pale, fontFamily: 'Cairo_400Regular', fontSize: 15 }, multilineInput: { minHeight: 94, paddingTop: 12 }, assistantChoices: { gap: 9, paddingBottom: 15 }, assistantChoice: { backgroundColor: C.cardAlt, borderRadius: 14, borderWidth: 1, borderColor: '#66615e', paddingHorizontal: 12, paddingVertical: 10 }, selectedChoice: { borderColor: C.amber, borderWidth: 2 }, choiceText: { color: C.pale, fontFamily: 'Cairo_600SemiBold', fontSize: 14, textAlign: 'right' }, languageToggle: { flexDirection: 'row', gap: 10, marginBottom: 14 }, languageToggleItem: { flex: 1, minHeight: 43, borderRadius: 13, backgroundColor: C.cardAlt, alignItems: 'center', justifyContent: 'center', borderColor: '#66615e', borderWidth: 1 }, languageToggleActive: { borderColor: C.amber, borderWidth: 2 }, focusRow: { flexDirection: 'row', justifyContent: 'flex-start', gap: 9, marginBottom: 8 }, focusChip: { borderRadius: 12, borderWidth: 1, borderColor: '#6b6663', paddingHorizontal: 13, paddingVertical: 7 }, focusWrap: { flexWrap: 'wrap' }, focusOption: { flexDirection: 'row', alignItems: 'center', maxWidth: '100%', gap: 4 }, focusLabelChip: { flexShrink: 1 }, focusSelected: { backgroundColor: C.cardAlt, borderColor: C.amber }, focusText: { color: C.pale, fontFamily: 'Cairo_400Regular', fontSize: 13 },
   engineOption: { alignSelf: 'stretch' }, settingsCard: { alignItems: 'center', backgroundColor: C.card, borderRadius: 24, padding: 25, gap: 14, marginTop: 18 }, settingsTitle: { color: C.pale, fontFamily: 'Cairo_700Bold', fontSize: 24 }, settingsText: { color: C.muted, textAlign: 'center', fontFamily: 'Cairo_400Regular', fontSize: 14 }, modalBackdrop: { ...StyleSheet.absoluteFill, backgroundColor: '#0009', justifyContent: 'flex-end', zIndex: 9 }, modalCard: { backgroundColor: C.cardAlt, borderTopLeftRadius: 24, borderTopRightRadius: 24, padding: 22, gap: 9, paddingBottom: 36 }, modalOption: { padding: 14, backgroundColor: C.card, borderRadius: 13 }, warning: { backgroundColor: '#5b4037', paddingHorizontal: 12, paddingVertical: 7 }, warningText: { textAlign: 'right', color: '#ffcf9f', fontFamily: 'Cairo_400Regular', fontSize: 11 },

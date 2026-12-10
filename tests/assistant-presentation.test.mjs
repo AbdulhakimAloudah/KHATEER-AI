@@ -61,39 +61,119 @@ test('key points show the latest fact and its source while accepting legacy summ
   assert.equal(sessionHighlights(undefined, 'ملخص قديم').summary, 'ملخص قديم');
 });
 
-test('an older source pauses only its panel, and returning resumes automatic following', () => {
+function scrollHarness() {
   const frames = new Map();
+  const states = new Map();
   let next = 0;
-  const states = [];
+  let active;
   const react = {
+    useCallback: (fn) => fn,
     useEffect() {},
-    useState: (initial) => [initial, (value) => states.push(value)],
+    useState: (initial) => {
+      const panel = active;
+      states.set(panel, initial);
+      return [initial, (value) => states.set(panel, value)];
+    },
     useRef: (current) => ({ current }),
   };
   const { useFollowLatest } = load('../lib/useFollowLatest.ts', { react, './assistantPresentation': presentation }, {
     requestAnimationFrame: (fn) => { frames.set(++next, fn); return next; },
     cancelAnimationFrame: (id) => { frames.delete(id); },
   });
-  const transcript = useFollowLatest();
-  const chat = useFollowLatest();
   const calls = [];
-  transcript.scrollProps.ref.current = {
-    scrollTo: ({ y }) => calls.push('source-' + y), scrollToEnd: () => calls.push('transcript-end'),
+  function panel(name) {
+    active = name;
+    const result = useFollowLatest();
+    result.scrollProps.ref.current = {
+      scrollTo: ({ y }) => calls.push([name, y]),
+      scrollToEnd: () => calls.push([name, 'latest']),
+    };
+    result.scrollProps.onLayout({ nativeEvent: { layout: { height: 200 } } });
+    result.scrollProps.onContentSizeChange(400, 1000);
+    return result;
+  }
+  const flush = () => {
+    const scheduled = [...frames.values()];
+    frames.clear();
+    scheduled.forEach((fn) => fn());
   };
-  chat.scrollProps.ref.current = { scrollToEnd: () => calls.push('chat-end') };
-  const flush = () => { const scheduled = [...frames.values()]; frames.clear(); scheduled.forEach((fn) => fn()); };
-  transcript.jumpTo(60);
-  transcript.scrollProps.onContentSizeChange();
-  chat.scrollProps.onContentSizeChange();
+  const event = (y, height = 200, content = 1000) => ({
+    nativeEvent: { contentOffset: { y }, layoutMeasurement: { height }, contentSize: { height: content } },
+  });
+  return { calls, event, flush, panel, states };
+}
+
+test('a source pauses only its pane and return to latest resumes following', () => {
+  const { calls, flush, panel, states } = scrollHarness();
+  const transcript = panel('transcript');
+  const chat = panel('chat');
   flush();
-  assert.deepEqual(calls, ['source-54', 'chat-end']);
+  calls.length = 0;
+  transcript.jumpTo(60);
+  transcript.scrollProps.onContentSizeChange(400, 1200);
+  chat.scrollProps.onContentSizeChange(400, 1200);
+  flush();
+  assert.deepEqual(calls, [['transcript', 54], ['chat', 'latest']]);
+  assert.equal(states.get('transcript'), false);
   transcript.returnToLatest();
   flush();
-  assert.equal(calls.at(-1), 'transcript-end');
-  transcript.scrollProps.onScrollBeginDrag();
-  transcript.scrollProps.onScroll({ nativeEvent: { contentOffset: { y: 20 }, layoutMeasurement: { height: 110 }, contentSize: { height: 850 } } });
-  transcript.scrollProps.onContentSizeChange();
+  assert.deepEqual(calls.at(-1), ['transcript', 'latest']);
+  assert.equal(states.get('transcript'), true);
+});
+
+test('layout and programmatic offsets cannot re-enable following while reading', () => {
+  const { calls, event, flush, panel, states } = scrollHarness();
+  const transcript = panel('transcript');
   flush();
-  assert.equal(calls.length, 3);
-  assert.equal(states.at(-1), false);
+  calls.length = 0;
+  const props = transcript.scrollProps;
+  props.onScrollBeginDrag();
+  props.onScroll(event(310));
+  props.onScrollEndDrag(event(310));
+  props.onLayout({ nativeEvent: { layout: { height: 690 } } });
+  props.onScroll(event(310, 690));
+  assert.equal(states.get('transcript'), true);
+  props.onContentSizeChange(400, 1200);
+  flush();
+  assert.equal(states.get('transcript'), false);
+  assert.deepEqual(calls, []);
+});
+
+test('a user fling back to newest restores auto-follow, and a visible source needs no arrow', () => {
+  const { calls, event, flush, panel, states } = scrollHarness();
+  const transcript = panel('transcript');
+  flush();
+  calls.length = 0;
+  const props = transcript.scrollProps;
+  props.onScrollBeginDrag();
+  props.onScrollEndDrag(event(500));
+  props.onMomentumScrollBegin();
+  props.onMomentumScrollEnd(event(775));
+  props.onContentSizeChange(400, 1200);
+  flush();
+  assert.deepEqual(calls, [['transcript', 'latest']]);
+  transcript.jumpTo(1100);
+  assert.equal(states.get('transcript'), true);
+  assert.deepEqual(calls.at(-1), ['transcript', 1000]);
+});
+
+test('conversation preferences round-trip locally and keep both panes usable', () => {
+  const saved = new Map();
+  const prefs = load('../lib/assistantPreferences.ts', {}, {
+    localStorage: { getItem: (key) => saved.get(key) ?? null, setItem: (key, value) => saved.set(key, value) },
+  });
+  assert.equal(prefs.readConversationSplit(), 0.5);
+  assert.equal(prefs.readConversationFont(), 'medium');
+  prefs.saveConversationSplit(0.7);
+  prefs.saveConversationFont('largest');
+  assert.equal(prefs.readConversationSplit(), 0.7);
+  assert.equal(prefs.readConversationFont(), 'largest');
+  assert.equal(prefs.conversationFontOffset('largest'), 4);
+  prefs.saveConversationSplit(1);
+  assert.equal(prefs.readConversationSplit(), 0.8);
+  assert.equal(prefs.transcriptHeight(600, 0.2), 120);
+  assert.equal(prefs.transcriptHeight(180, 0.2), 104);
+  assert.equal(prefs.transcriptHeight(180, 0.8), 124);
+  const shortSplit = prefs.transcriptHeight(90, 0.2);
+  assert.ok(shortSplit > 0 && shortSplit < 90);
 });

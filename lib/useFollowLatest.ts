@@ -1,57 +1,108 @@
-import { type ComponentRef, useEffect, useRef, useState } from 'react';
-import { type NativeScrollEvent, type NativeSyntheticEvent, type ScrollView } from 'react-native';
+import { type ComponentRef, useCallback, useEffect, useRef, useState } from 'react';
+import { type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent, type ScrollView } from 'react-native';
 import { isNearLatest } from './assistantPresentation';
+
+type ScrollEvent = NativeSyntheticEvent<NativeScrollEvent>;
+const preserveVisibleContent = { minIndexForVisible: 0 };
 
 export function useFollowLatest() {
   const scroll = useRef<ComponentRef<typeof ScrollView>>(null);
+  const position = useRef({ offset: 0, viewport: 0, content: 0 });
   const follow = useRef(true);
-  const manual = useRef(false);
+  const gesture = useRef<'idle' | 'dragging' | 'released' | 'momentum'>('idle');
   const frame = useRef<number | null>(null);
   const [atLatest, setAtLatest] = useState(true);
 
-  function cancelFrame() {
+  const cancelFrame = useCallback(() => {
     if (frame.current !== null) cancelAnimationFrame(frame.current);
     frame.current = null;
-  }
-  useEffect(() => () => cancelFrame(), []);
+  }, []);
+  useEffect(() => cancelFrame, [cancelFrame]);
 
-  function contentChanged() {
-    if (!follow.current) return;
-    cancelFrame();
+  function nearLatest() {
+    const { offset, viewport, content } = position.current;
+    return isNearLatest(offset, viewport, content);
+  }
+
+  const syncLayout = useCallback(() => {
+    if (gesture.current === 'dragging' || gesture.current === 'momentum') return;
+    if (!follow.current) {
+      setAtLatest(nearLatest());
+      return;
+    }
+    if (frame.current !== null) return;
     frame.current = requestAnimationFrame(() => {
       frame.current = null;
-      if (follow.current) scroll.current?.scrollToEnd({ animated: false });
+      if (!follow.current) return;
+      gesture.current = 'idle';
+      const { viewport, content } = position.current;
+      position.current.offset = Math.max(0, content - viewport);
+      scroll.current?.scrollToEnd({ animated: false });
+      setAtLatest(true);
     });
+  }, []);
+
+  function updatePosition({ nativeEvent }: ScrollEvent) {
+    position.current = { offset: nativeEvent.contentOffset.y, viewport: nativeEvent.layoutMeasurement.height, content: nativeEvent.contentSize.height };
+    const near = nearLatest();
+    if (gesture.current === 'dragging' || gesture.current === 'momentum') follow.current = near;
+    setAtLatest(follow.current || near);
   }
-  function onScroll({ nativeEvent }: NativeSyntheticEvent<NativeScrollEvent>) {
-    if (!manual.current) return;
-    const nearEnd = isNearLatest(nativeEvent.contentOffset.y, nativeEvent.layoutMeasurement.height, nativeEvent.contentSize.height);
-    follow.current = nearEnd;
-    setAtLatest(nearEnd);
-  }
+
   function onScrollBeginDrag() {
     cancelFrame();
-    manual.current = true;
+    gesture.current = 'dragging';
     follow.current = false;
   }
-  function jumpTo(y: number) {
+
+  function onScrollEndDrag(event: ScrollEvent) {
+    if (gesture.current !== 'dragging') return;
+    updatePosition(event);
+    gesture.current = 'released';
+  }
+
+  function onMomentumScrollBegin() {
+    if (gesture.current === 'released') gesture.current = 'momentum';
+  }
+
+  function onMomentumScrollEnd(event: ScrollEvent) {
+    updatePosition(event);
+    if (gesture.current === 'momentum' || gesture.current === 'released') gesture.current = 'idle';
+  }
+
+  const jumpTo = useCallback((y: number) => {
     cancelFrame();
-    manual.current = false;
+    gesture.current = 'idle';
     follow.current = false;
-    setAtLatest(false);
-    scroll.current?.scrollTo({ y: Math.max(0, y - 6), animated: true });
-  }
-  function returnToLatest() {
-    manual.current = false;
+    const { viewport, content } = position.current;
+    const offset = Math.max(0, Math.min(y - 6, content - viewport));
+    position.current.offset = offset;
+    setAtLatest(nearLatest());
+    scroll.current?.scrollTo({ y: offset, animated: true });
+  }, [cancelFrame]);
+
+  const returnToLatest = useCallback(() => {
+    gesture.current = 'idle';
     follow.current = true;
-    setAtLatest(true);
-    contentChanged();
+    syncLayout();
+  }, [syncLayout]);
+
+  function onContentSizeChange(_width: number, height: number) {
+    position.current.content = height;
+    syncLayout();
   }
+
+  function onLayout({ nativeEvent }: LayoutChangeEvent) {
+    position.current.viewport = nativeEvent.layout.height;
+    syncLayout();
+  }
+
   return {
     atLatest, jumpTo, returnToLatest,
     scrollProps: {
-      ref: scroll, onScroll, onScrollBeginDrag, onScrollEndDrag: onScroll,
-      onContentSizeChange: contentChanged, onLayout: contentChanged, scrollEventThrottle: 32,
+      ref: scroll, onScroll: updatePosition, onScrollBeginDrag, onScrollEndDrag, onMomentumScrollBegin, onMomentumScrollEnd,
+      onContentSizeChange, onLayout, scrollEventThrottle: 32, showsVerticalScrollIndicator: true, persistentScrollbar: false,
+      maintainVisibleContentPosition: atLatest ? undefined : preserveVisibleContent,
     },
   };
 }
