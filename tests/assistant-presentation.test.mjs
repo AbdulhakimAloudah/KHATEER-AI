@@ -13,24 +13,41 @@ function load(path, modules = {}, globals = {}) {
 }
 
 const presentation = load('../lib/assistantPresentation.ts');
-const { transcriptGroups, batchShade, sessionHighlights, sourceOffset } = presentation;
+const { sessionHighlights } = presentation;
+const { reviseUtterance, visibleUtterances, answerRowKey } = load('../lib/assistantRendering.ts');
 
-test('transcript groups retain real batch numbers and keep every source/translation pair intact', () => {
-  const row = (id, number) => ({ id, batch_number: number, source_text: 'source-' + id, translation: 'translation-' + id });
-  const groups = transcriptGroups([row('old', null), row('a', 1), row('b', 1), row('c', 2), row('d', 3)]);
-  assert.deepEqual(Array.from(groups, (group) => group.number), [null, 1, 2, 3]);
-  assert.equal(groups[1].segments[1].source_text, 'source-b');
-  assert.equal(groups[1].segments[1].translation, 'translation-b');
-  assert.equal(batchShade(1), batchShade(3));
-  assert.notEqual(batchShade(1), batchShade(2));
+test('speech corrections reuse the same row, and identical partials preserve its state', () => {
+  let nextId = 0;
+  const makeId = () => 'segment-' + ++nextId;
+  const initial = reviseUtterance(null, '你好', makeId);
+  const corrected = reviseUtterance(initial, '您好', makeId);
+  assert.equal(corrected.id, initial.id);
+  assert.equal(corrected.text, '您好');
+  assert.equal(reviseUtterance(corrected, '您好', makeId), corrected);
+  assert.equal(nextId, 1);
 });
 
-test('source position is calculated by exact segment ID even within the same batch', () => {
-  const groups = new Map([['batch-2', 160]]);
-  const positions = new Map([['a', { group: 'batch-2', y: 10 }], ['b', { group: 'batch-2', y: 55 }]]);
-  assert.equal(sourceOffset('b', groups, positions), 215);
-  assert.equal(sourceOffset('a', groups, positions), 170);
-  assert.equal(sourceOffset('unknown', groups, positions), undefined);
+test('final text supplants its draft in place and receives each translation update', () => {
+  const old = { id: 'legacy', batch_number: null, source_text: '你好', translation: 'مرحباً' };
+  const draft = { id: 'new', text: '多' };
+  const final = { id: draft.id, batch_number: 2, source_text: '多少钱？', translation: '' };
+  const ids = (segments, partial) => Array.from(visibleUtterances(segments, partial), (row) => row.id);
+
+  assert.deepEqual(ids([old], draft), ['legacy', 'new']);
+  assert.equal(visibleUtterances([old], draft)[1].partial, true);
+  assert.deepEqual(ids([old, final], draft), ['legacy', 'new']);
+  assert.equal(visibleUtterances([old, final], draft)[1].partial, false);
+  assert.equal(visibleUtterances([old, final], draft)[1].text, '多少钱？');
+  assert.equal(visibleUtterances([old, { ...final, translation: 'كم' }], null)[1].translation, 'كم');
+  assert.equal(visibleUtterances([old, { ...final, translation: 'كم السعر؟' }], null)[1].translation, 'كم السعر؟');
+  assert.equal(final.batch_number, 2);
+});
+
+test('a streaming answer and its stored reply use the same question identity', () => {
+  const pendingQuestionId = 'question-1';
+  const reply = { id: 'saved-reply', assistant_meta: { reply_to: pendingQuestionId } };
+  assert.equal(answerRowKey(pendingQuestionId), answerRowKey(reply.assistant_meta.reply_to));
+  assert.notEqual(answerRowKey(pendingQuestionId), answerRowKey('question-2'));
 });
 
 test('key points show the latest fact and its source while accepting legacy summaries', () => {

@@ -1,7 +1,7 @@
 import { StatusBar } from 'expo-status-bar';
 import { Cairo_400Regular, Cairo_600SemiBold, Cairo_700Bold, useFonts } from '@expo-google-fonts/cairo';
 import { ExpoSpeechRecognitionModule, useSpeechRecognitionEvent } from 'expo-speech-recognition';
-import { Children, useEffect, useMemo, useRef, useState } from 'react';
+import { Children, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator, Alert, Image, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView,
   SafeAreaView, Share, StatusBar as NativeStatusBar, StyleSheet, Text, TextInput, View,
@@ -13,7 +13,8 @@ import { createAssistantBatches } from './lib/assistantBatches';
 import { addCustomFocus, focusLabel, hasFocus, suggestedFocus, toggleFocus, uniqueFocus, withoutFocus } from './lib/sessionFocus';
 import { useQwenSpeech } from './lib/qwenSpeech';
 import type { AssistantSource } from './lib/assistantTypes';
-import { batchShade, pointKind, sessionHighlights, sourceOffset, transcriptGroups } from './lib/assistantPresentation';
+import { pointKind, sessionHighlights } from './lib/assistantPresentation';
+import { answerRowKey, reviseUtterance, visibleUtterances, type UtteranceDraft } from './lib/assistantRendering';
 import { useFollowLatest } from './lib/useFollowLatest';
 
 type Screen = 'home' | 'assistants' | 'history' | 'live' | 'assistant' | 'text' | 'newSession' | 'settings' | 'addAssistant';
@@ -61,6 +62,8 @@ export default function App() {
   const [listening, setListening] = useState(false);
   const [recognitionStarting, setRecognitionStarting] = useState(false);
   const [draft, setDraft] = useState('');
+  const [assistantDraft, setAssistantDraft] = useState<UtteranceDraft | null>(null);
+  const assistantDraftRef = useRef<UtteranceDraft | null>(null);
   const [translation, setTranslation] = useState('');
   const [explanation, setExplanation] = useState('');
   const [recognitionError, setRecognitionError] = useState('');
@@ -84,7 +87,7 @@ export default function App() {
   const savedFinalRef = useRef('');
   const currentSegmentsRef = useRef<KhateerSegment[]>([]);
   const currentMessagesRef = useRef<KhateerMessage[]>([]);
-  const inFlightQuestions = useRef(new Set<string>());
+  const inFlightQuestions = useRef(new Map<string, string>());
   const inFlightSummaries = useRef(new Set<string>());
   const legacySummaryEligible = useRef<string | null>(null);
   const queuedTranslations = useRef(0);
@@ -123,15 +126,27 @@ export default function App() {
 
   const persistFinalText = (value: string) => {
     const text = value.trim();
-    if (!text || text === savedFinalRef.current) return;
+    if (!text) return;
+    const isAssistant = speechScreen.current === 'assistant';
+    const pending = isAssistant ? assistantDraftRef.current : null;
+    if (text === savedFinalRef.current) {
+      if (pending) {
+        assistantDraftRef.current = null;
+        setAssistantDraft(null);
+      }
+      return;
+    }
     savedFinalRef.current = text;
-    setDraft('');
+    if (isAssistant) {
+      assistantDraftRef.current = null;
+    } else setDraft('');
     const localSession = sessionRef.current;
     const nextSegments = [...currentSegmentsRef.current];
-    const segment: KhateerSegment = { id: uid(), source_text: text, translation: '', explanation: '', created_at: new Date().toISOString() };
+    const segment: KhateerSegment = { id: pending?.id ?? uid(), source_text: text, translation: '', explanation: '', created_at: new Date().toISOString() };
     nextSegments.push(segment);
     currentSegmentsRef.current = nextSegments;
     setSegments(nextSegments);
+    if (isAssistant) setAssistantDraft(null);
     const profile = getAssistant(localSession?.assistant_id ?? assistantChoice.id, assistants);
     if (localSession) {
       try { batches.capture(localSession.id, segment, profile); }
@@ -144,11 +159,14 @@ export default function App() {
     setBusy(true);
     const updateTranslation = (tr: string, ex: string) => {
       if (localSession ? sessionRef.current?.id !== localSession.id : Boolean(sessionRef.current)) return;
-      if (!currentSegmentsRef.current.some((item) => item.id === segment.id)) return;
+      const shown = currentSegmentsRef.current.find((item) => item.id === segment.id);
+      if (!shown || (localSession && shown.translation === tr && shown.explanation === ex)) return;
       currentSegmentsRef.current = currentSegmentsRef.current.map((item) => item.id === segment.id ? { ...item, translation: tr, explanation: ex } : item);
       setSegments(currentSegmentsRef.current);
-      setTranslation(currentSegmentsRef.current.map((item) => item.translation).filter(Boolean).join('\n'));
-      if (!localSession) setExplanation(ex);
+      if (!localSession) {
+        setTranslation(currentSegmentsRef.current.map((item) => item.translation).filter(Boolean).join('\n'));
+        setExplanation(ex);
+      }
     };
     const request = queueRef.current.then(async () => {
       try {
@@ -182,7 +200,11 @@ export default function App() {
 
   const displayPartial = (text: string) => {
     if (speechScreen.current === 'text') setManualText(text);
-    else setDraft(text);
+    else if (speechScreen.current === 'assistant') {
+      const next = reviseUtterance(assistantDraftRef.current, text, uid);
+      assistantDraftRef.current = next;
+      setAssistantDraft(next);
+    } else setDraft(text);
   };
   const acceptSpeech = (text: string) => {
     if (speechScreen.current === 'text') setManualText(text);
@@ -193,6 +215,8 @@ export default function App() {
       const session = sessionRef.current;
       batches.flush(session.id, getAssistant(session.assistant_id, assistants));
     }
+    assistantDraftRef.current = null;
+    setAssistantDraft(null);
     speechScreen.current = 'home';
     activeEngine.current = null;
     setListening(false);
@@ -316,7 +340,7 @@ export default function App() {
   };
   const answerQuestion = async (session: KhateerSession, userMessage: KhateerMessage) => {
     if (inFlightQuestions.current.has(session.id)) return;
-    inFlightQuestions.current.add(session.id);
+    inFlightQuestions.current.set(session.id, userMessage.id);
     setAnswerDraft('');
     setAnswering(true);
     try {
@@ -401,7 +425,7 @@ export default function App() {
       {screen === 'history' && <HistoryScreen sessions={sessions} onOpen={openSession} onTab={switchTab} />}
       {screen === 'newSession' && <NewSessionScreen assistants={assistants} assistant={assistantChoice} title={sessionTitle} context={sessionContext} source={sourceLanguage} target={targetLanguage} focus={focus} busy={busy} onBack={() => setScreen('assistants')} onAssistant={setAssistantChoice} onTitle={setSessionTitle} onContext={setSessionContext} onSource={setSourceLanguage} onTarget={setTargetLanguage} onFocus={setFocus} onBegin={beginSession} />}
       {screen === 'live' && <LiveScreen source={sourceLanguage} target={targetLanguage} draft={draft} translation={translation} busy={busy} listening={listening} starting={recognitionStarting} error={recognitionError} onBack={() => leaveSpeech('home')} onPick={setLanguagePicker} onSwap={() => { setSourceLanguage(targetLanguage); setTargetLanguage(sourceLanguage); }} onMic={() => void startListening()} onStop={stopListening} />}
-      {screen === 'assistant' && <AssistantConversation key={currentSession?.id} session={currentSession} assistant={selectedAssistant} segments={segments} messages={messages} draft={draft} question={question} answering={answering} answerDraft={answerDraft} summaryPending={summaryPending} analysisError={analysisError} listening={listening} starting={recognitionStarting} error={recognitionError} onBack={() => leaveSpeech('history')} onStop={stopListening} onMic={() => void startListening((currentSession?.source_language as Language | undefined) ?? sourceLanguage)} onQuestion={setQuestion} onAsk={askAssistant} onRetryQuestion={(message) => { if (currentSession) void answerQuestion(currentSession, message); }} onRetryAnalysis={() => { if (currentSession) { setAnalysisError(''); batches.retry(currentSession.id, selectedAssistant); } }} onSummary={() => void summarize()} onShare={() => void shareSession()} />}
+      {screen === 'assistant' && <AssistantConversation key={currentSession?.id} session={currentSession} assistant={selectedAssistant} segments={segments} messages={messages} draft={assistantDraft} question={question} answering={answering} answeringQuestionId={currentSession ? inFlightQuestions.current.get(currentSession.id) : undefined} answerDraft={answerDraft} summaryPending={summaryPending} analysisError={analysisError} listening={listening} starting={recognitionStarting} error={recognitionError} onBack={() => leaveSpeech('history')} onStop={stopListening} onMic={() => void startListening((currentSession?.source_language as Language | undefined) ?? sourceLanguage)} onQuestion={setQuestion} onAsk={askAssistant} onRetryQuestion={(message) => { if (currentSession) void answerQuestion(currentSession, message); }} onRetryAnalysis={() => { if (currentSession) { setAnalysisError(''); batches.retry(currentSession.id, selectedAssistant); } }} onSummary={() => void summarize()} onShare={() => void shareSession()} />}
       {screen === 'text' && <TextTranslationScreen source={sourceLanguage} target={targetLanguage} text={manualText} result={manualTranslation} busy={busy} listening={listening} starting={recognitionStarting} error={recognitionError} onBack={() => leaveSpeech('home')} onSource={setSourceLanguage} onTarget={setTargetLanguage} onSwap={() => { setSourceLanguage(targetLanguage); setTargetLanguage(sourceLanguage); }} onText={setManualText} onTranslate={() => void translateManual()} onMic={() => void startListening(sourceLanguage)} />}
       {screen === 'settings' && <SettingsScreen engine={speechEngine} onEngineChange={(engine) => { localStorage.setItem(speechEngineKey, engine); setSpeechEngine(engine); }} onBack={() => setScreen('home')} onReset={() => Alert.alert('حذف الجلسات', 'لا يوجد خيار حذف تلقائي؛ الجلسات محفوظة في حسابك الخاص.')} />}
       {screen === 'addAssistant' && <AddAssistantScreen name={newName} description={newDescription} duties={newDuties} skills={newSkills} onBack={() => setScreen('assistants')} onName={setNewName} onDescription={setNewDescription} onDuties={setNewDuties} onSkills={setNewSkills} onSave={() => void saveCustomAssistant()} />}
@@ -461,16 +485,31 @@ function HistoryScreen({ sessions, onOpen, onTab }: { sessions: KhateerSession[]
 function LiveScreen({ source, target, draft, translation, busy, listening, starting, error, onBack, onPick, onSwap, onMic, onStop }: { source: Language; target: Language; draft: string; translation: string; busy: boolean; listening: boolean; starting: boolean; error: string; onBack: () => void; onPick: (key: 'source' | 'target') => void; onSwap: () => void; onMic: () => void; onStop: () => void }) {
   return <View style={styles.standalone}><AppHeader title="الترجمة المباشرة" onBack={onBack} /><View style={styles.languageRow}><Pressable style={styles.languageButton} onPress={() => onPick('target')} disabled={listening || starting}><Text style={styles.languageLabel}>{languageName(target)}⌄</Text></Pressable><Pressable style={styles.swapButton} onPress={onSwap}><Text style={styles.swapGlyph}>←</Text></Pressable><Pressable style={styles.languageButton} onPress={() => onPick('source')} disabled={listening || starting}><Text style={styles.languageLabel}>{languageName(source)}⌄</Text></Pressable></View><View style={styles.liveCard}><ScrollView><Text style={styles.liveSource}>{draft || (listening ? 'أستمع إليك…' : 'تحدث ليظهر الكلام هنا…')}</Text>{translation ? <Text style={styles.liveTranslation}>{translation}</Text> : busy ? <Text style={styles.helperText}>جارٍ ترجمة العبارة…</Text> : null}</ScrollView></View><Text style={styles.micHint}>{error || 'اضغط للتحدث'}</Text><Pressable onPress={listening ? onStop : onMic} disabled={starting} style={[styles.micLarge, listening && styles.micListening]}><Text style={styles.micLargeGlyph}>{starting ? '…' : listening ? '■' : '♩'}</Text></Pressable></View>;
 }
+const AssistantUtterance = memo(function AssistantUtterance({
+  id, text, translation, partial, highlighted, sourceLanguage, targetLanguage, onPosition,
+}: {
+  id: string; text: string; translation: string; partial: boolean; highlighted: boolean;
+  sourceLanguage?: string; targetLanguage?: string; onPosition: (id: string, y: number) => void;
+}) {
+  return <View collapsable={false} onLayout={({ nativeEvent }) => onPosition(id, nativeEvent.layout.y)}
+    style={[styles.assistantUtterance, highlighted && styles.highlightedSegment]}>
+    <Text style={[styles.assistantOriginal, partial && styles.assistantPartial,
+      sourceLanguage === 'zh-CN' ? styles.assistantChinese : styles.assistantArabic]}>{text}</Text>
+    {!!translation && <Text style={[styles.assistantSegmentTranslation,
+      targetLanguage === 'zh-CN' ? styles.assistantChinese : styles.assistantArabic]}>{translation}</Text>}
+  </View>;
+});
+
 type AssistantConversationProps = {
   session: KhateerSession | null; assistant: KhateerAssistant; segments: KhateerSegment[]; messages: KhateerMessage[];
-  draft: string; question: string; answering: boolean; answerDraft: string; summaryPending: boolean; analysisError: string;
+  draft: UtteranceDraft | null; question: string; answering: boolean; answeringQuestionId?: string; answerDraft: string; summaryPending: boolean; analysisError: string;
   listening: boolean; starting: boolean; error: string; onBack: () => void; onMic: () => void; onStop: () => void;
   onQuestion: (text: string) => void; onAsk: () => void; onRetryQuestion: (message: KhateerMessage) => void;
   onRetryAnalysis: () => void; onSummary: () => void; onShare: () => void;
 };
 
 function AssistantConversation({
-  session, assistant, segments, messages, draft, question, answering, answerDraft, summaryPending, analysisError,
+  session, assistant, segments, messages, draft, question, answering, answeringQuestionId, answerDraft, summaryPending, analysisError,
   listening, starting, error, onBack, onMic, onStop, onQuestion, onAsk, onRetryQuestion, onRetryAnalysis, onSummary, onShare,
 }: AssistantConversationProps) {
   const transcript = useFollowLatest();
@@ -478,34 +517,50 @@ function AssistantConversation({
   const [highlightsOpen, setHighlightsOpen] = useState(false);
   const [highlight, setHighlight] = useState<string | null>(null);
   const highlightTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const groupPositions = useRef(new Map<string, number>());
-  const segmentPositions = useRef(new Map<string, { group: string; y: number }>());
+  const segmentPositions = useRef(new Map<string, number>());
   const pendingJump = useRef<string | null>(null);
-  const groups = useMemo(() => transcriptGroups(segments), [segments]);
+  const rows = useMemo(() => visibleUtterances(segments, draft), [segments, draft]);
   const byId = useMemo(() => new Map(segments.map((segment) => [segment.id, segment])), [segments]);
-  const batchDates = new Map(segments.flatMap((segment) => segment.batch_number ? [[segment.batch_number, segment.created_at] as const] : []));
-  const answered = new Set(messages.map((message) => message.assistant_meta?.reply_to));
+  const { answered, items } = useMemo(() => {
+    const batchDates = new Map(segments.flatMap((segment) =>
+      segment.batch_number ? [[segment.batch_number, segment.created_at] as const] : []));
+    const answered = new Set(messages.map((message) => message.assistant_meta?.reply_to));
+    const comments = Object.entries(session?.assistant_memory?.batches ?? {})
+      .flatMap(([number, entry]) => entry.status === 'finished' && entry.comment?.trim()
+        ? [{ key: 'comment-' + number, text: entry.comment, sources: entry.sources ?? [],
+          date: entry.created_at ?? batchDates.get(Number(number)) ?? '', message: undefined }] : []);
+    const turns = messages.map((message) => {
+      const replyTo = message.assistant_meta?.reply_to;
+      return { key: message.role === 'assistant' && replyTo ? answerRowKey(replyTo) : message.id,
+        text: message.content, sources: message.assistant_meta?.sources ?? [], date: message.created_at, message };
+    });
+    return { answered, items: [...comments, ...turns].sort((a, b) => a.date.localeCompare(b.date)) };
+  }, [messages, segments, session?.assistant_memory]);
   const highlights = sessionHighlights(session?.assistant_memory, session?.summary);
-  const comments = Object.entries(session?.assistant_memory?.batches ?? {})
-    .flatMap(([number, entry]) => entry.status === 'finished' && entry.comment?.trim()
-      ? [{ kind: 'comment' as const, text: entry.comment, number: Number(number), sources: entry.sources ?? [],
-        date: entry.created_at ?? batchDates.get(Number(number)) ?? '' }] : []);
-  const items = [...comments, ...messages.map((message) => ({ kind: 'message' as const, message, date: message.created_at }))]
-    .sort((a, b) => a.date.localeCompare(b.date));
+  const pendingAnswer = answeringQuestionId && !answered.has(answeringQuestionId);
+  const turns = pendingAnswer ? [...items, {
+    key: answerRowKey(answeringQuestionId), text: answerDraft, sources: [], date: '', message: undefined,
+  }] : items;
 
   useEffect(() => () => clearTimeout(highlightTimer.current), []);
 
-  const finishJump = () => {
+  const jumpTo = useRef(transcript.jumpTo);
+  jumpTo.current = transcript.jumpTo;
+  const finishJump = useCallback(() => {
     const id = pendingJump.current;
     if (!id) return;
-    const y = sourceOffset(id, groupPositions.current, segmentPositions.current);
+    const y = segmentPositions.current.get(id);
     if (y === undefined) return;
     pendingJump.current = null;
-    transcript.jumpTo(y);
+    jumpTo.current(y);
     clearTimeout(highlightTimer.current);
     setHighlight(id);
     highlightTimer.current = setTimeout(() => setHighlight(null), 2300);
-  };
+  }, []);
+  const onPosition = useCallback((id: string, y: number) => {
+    segmentPositions.current.set(id, y);
+    finishJump();
+  }, [finishJump]);
   const openSource = (source: AssistantSource) => {
     if (!byId.has(source.segment_id)) return;
     setHighlightsOpen(false);
@@ -515,40 +570,34 @@ function AssistantConversation({
   const sourcesView = (sources: AssistantSource[]) => {
     const unique = [...new Map(sources.map((source) => [source.segment_id, source])).values()];
     if (!unique.length) return null;
-    return <View style={styles.assistantSources}>{unique.map((source, index) => {
+    return <View style={styles.assistantSources}>{unique.map((source) => {
       const segment = byId.get(source.segment_id);
-      const number = segment?.batch_number ?? source.batch_number;
-      const repeatedBatch = unique.some((other) => other.segment_id !== source.segment_id &&
-        (byId.get(other.segment_id)?.batch_number ?? other.batch_number) === number);
-      const label = (number ? 'المصدر (' + number + ')' : 'النص الأصلي') + (repeatedBatch ? ' · ' + (index + 1) : '');
+      const label = unique.length > 1 && source.quote ? source.quote : 'النص الأصلي';
       return <Pressable key={source.segment_id} accessibilityRole="button"
         accessibilityLabel={label + '، ' + source.quote} disabled={!segment} onPress={() => openSource(source)}
         style={styles.assistantSourceChip}>
-        <Text style={styles.assistantSourceText}>{label}</Text>
+        <Text numberOfLines={1} style={styles.assistantSourceText}>{label}</Text>
       </Pressable>;
     })}</View>;
   };
-  const shade = (number: number | null) => batchShade(number) ? styles.evenAssistantBatch : styles.oddAssistantBatch;
 
   return (
-    <KeyboardAvoidingView style={styles.standalone} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-      <AppHeader title="ترجمة مع مساعد" subtitle={session?.title ?? 'جلسة ترجمة جديدة'} onBack={onBack} />
+    <KeyboardAvoidingView style={[styles.standalone, styles.assistantSurface]} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      <View style={styles.assistantHeader}>
+        <Pressable accessibilityRole="button" accessibilityLabel="رجوع" onPress={onBack} style={styles.back}>
+          <Text style={styles.backText}>‹</Text>
+        </Pressable>
+        <View style={styles.assistantHeaderText}>
+          <Text numberOfLines={1} style={styles.assistantTitle}>{session?.title ?? 'ترجمة مع مساعد'}</Text>
+          <Text numberOfLines={1} style={styles.assistantSecondary}>{assistant.name}</Text>
+        </View>
+      </View>
       <View style={styles.assistantPanels}>
-        <View style={[styles.chatTranslation, styles.assistantPanel]}>
-          <Text style={styles.sectionLabel}>النص المترجم</Text>
+        <View style={styles.assistantPanel}>
           <ScrollView {...transcript.scrollProps} style={styles.assistantScroll} keyboardShouldPersistTaps="handled" removeClippedSubviews={false}>
-            {groups.map((group) => <View key={group.key} collapsable={false} style={[styles.assistantBatch, shade(group.number)]}
-              onLayout={({ nativeEvent }) => { groupPositions.current.set(group.key, nativeEvent.layout.y); finishJump(); }}>
-              {group.number !== null && <Text style={styles.assistantBatchNumber}>{'(' + group.number + ')'}</Text>}
-              {group.segments.map((segment) => <View key={segment.id} collapsable={false}
-                onLayout={({ nativeEvent }) => { segmentPositions.current.set(segment.id, { group: group.key, y: nativeEvent.layout.y }); finishJump(); }}
-                style={[styles.assistantSegment, highlight === segment.id && styles.highlightedSegment]}>
-                <Text style={styles.chatText}>{segment.source_text}</Text>
-                {!!segment.translation && <Text style={styles.assistantSegmentTranslation}>{segment.translation}</Text>}
-              </View>)}
-            </View>)}
-            {!!draft && <Text style={styles.chatText}>{draft}</Text>}
-            {!draft && !segments.length && <Text style={styles.chatText}>ابدأ التحدث لعرض النص هنا.</Text>}
+            {rows.map((row) => <AssistantUtterance key={row.id} {...row} highlighted={highlight === row.id}
+              sourceLanguage={session?.source_language} targetLanguage={session?.target_language} onPosition={onPosition} />)}
+            {!rows.length && <Text style={styles.assistantSecondary}>ابدأ التحدث لعرض النص هنا.</Text>}
           </ScrollView>
           <View style={styles.assistantMicRow}>
             {!transcript.atLatest && <Pressable accessibilityRole="button" onPress={transcript.returnToLatest} style={styles.assistantSourceChip}>
@@ -560,32 +609,27 @@ function AssistantConversation({
             </Pressable>
           </View>
         </View>
-        <View style={[styles.chatAssistant, styles.assistantPanel]}>
-          <Text style={styles.sectionLabel}>تعليق المساعد</Text>
-          <Text style={styles.assistantName}>{assistant.name}</Text>
+        <View style={styles.assistantDivider} />
+        <View style={styles.assistantPanel}>
           <ScrollView {...conversation.scrollProps} style={styles.assistantScroll} keyboardShouldPersistTaps="handled">
-            {items.map((item) => item.kind === 'comment'
-              ? <View key={'comment-' + item.number} style={[styles.messageBubble, shade(item.number)]}>
-                  <Text style={styles.assistantBatchNumber}>{'(' + item.number + ')'}</Text>
-                  <Text style={styles.chatText}>{item.text}</Text>
-                  {sourcesView(item.sources)}
-                </View>
-              : <View key={item.message.id} style={[styles.messageBubble, item.message.role === 'assistant' && styles.assistantMessage]}>
-                  <Text style={styles.chatText}>{item.message.content}</Text>
-                  {sourcesView(item.message.assistant_meta?.sources ?? [])}
-                  {!answering && item.message.role === 'user' && item.message.assistant_meta?.version === 1 && !answered.has(item.message.id) &&
-                    <Pressable accessibilityRole="button" style={styles.assistantSourceChip} onPress={() => onRetryQuestion(item.message)}>
-                      <Text style={styles.assistantSourceText}>إعادة المحاولة</Text>
-                    </Pressable>}
-                </View>)}
-            {answering && <View style={[styles.messageBubble, styles.assistantMessage]}>
-              <Text style={styles.assistantBatchNumber}>{answerDraft ? 'رد قيد التحقق…' : 'جارٍ إعداد الإجابة…'}</Text>
-              {!!answerDraft && <Text style={styles.chatText}>{answerDraft}</Text>}
-            </View>}
+            {turns.map((item) => {
+              const userMessage = item.message?.role === 'user' ? item.message : undefined;
+              return <View key={item.key} style={styles.assistantTurn}>
+                {!!userMessage && <Text style={styles.assistantSecondary}>أنت</Text>}
+                <Text style={[styles.chatText, !item.text && styles.assistantWaiting]}>
+                  {item.text || 'جارٍ إعداد الإجابة…'}
+                </Text>
+                {sourcesView(item.sources)}
+                {!answering && userMessage?.assistant_meta?.version === 1 && !answered.has(userMessage.id) &&
+                  <Pressable accessibilityRole="button" style={styles.assistantSourceChip} onPress={() => onRetryQuestion(userMessage)}>
+                    <Text style={styles.assistantSourceText}>إعادة المحاولة</Text>
+                  </Pressable>}
+              </View>;
+            })}
             {!!analysisError && <Pressable accessibilityRole="button" style={styles.assistantSourceChip} onPress={onRetryAnalysis}>
               <Text style={styles.assistantSourceText}>{analysisError} · إعادة المحاولة</Text>
             </Pressable>}
-            {!items.length && !answering && !analysisError &&
+            {!turns.length && !answering && !analysisError &&
               <Text style={styles.chatText}>ستظهر تعليقات المساعد هنا عندما توجد معلومة تستحق التوضيح.</Text>}
           </ScrollView>
           {!conversation.atLatest && <Pressable accessibilityRole="button" onPress={conversation.returnToLatest} style={styles.assistantSourceChip}>
@@ -612,8 +656,8 @@ function AssistantConversation({
             <Text style={styles.sectionLabel}>أهم النقاط السابقة</Text>
             <ScrollView style={styles.highlightsScroll} keyboardShouldPersistTaps="handled">
               {!!highlights.summary && <Text style={styles.chatText}>{highlights.summary}</Text>}
-              {highlights.points.map((point) => <View key={point.id} style={styles.messageBubble}>
-                <Text style={styles.assistantBatchNumber}>{pointKind[point.kind]}{point.updated ? ' · أحدث معلومة' : ''}</Text>
+              {highlights.points.map((point) => <View key={point.id} style={styles.assistantTurn}>
+                <Text style={styles.assistantSecondary}>{pointKind[point.kind]}{point.updated ? ' · أحدث معلومة' : ''}</Text>
                 <Text style={styles.chatText}>{point.text}</Text>
                 {sourcesView([point.source])}
               </View>)}
@@ -755,23 +799,36 @@ const styles = StyleSheet.create({
   navWrap: { height: 84, paddingHorizontal: 14, paddingBottom: 6, flexDirection: 'row', alignItems: 'center', gap: 10 }, nav: { flex: 1, height: 62, borderRadius: 32, backgroundColor: C.card, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 4 }, navItem: { flex: 1, height: 52, alignItems: 'center', justifyContent: 'center', borderRadius: 26, gap: 0 }, navActive: { backgroundColor: '#7d7d7d' }, navImage: { width: 27, height: 28 }, navLabel: { color: '#c28f41', fontSize: 10, lineHeight: 15, fontFamily: 'Cairo_600SemiBold' }, navActiveText: { color: C.amber }, navLive: { height: 60, width: 60, borderRadius: 30, backgroundColor: C.orange, alignItems: 'center', justifyContent: 'center' }, liveChatIcon: { width: 44, height: 43, alignItems: 'center', justifyContent: 'center' }, liveChatBubble: { width: 39, height: 32, borderWidth: 2, borderColor: '#fff', borderRadius: 19, alignItems: 'center', justifyContent: 'center' }, liveChatDots: { flexDirection: 'row', alignItems: 'center', gap: 4 }, liveChatDot: { width: 4, height: 4, borderRadius: 2, backgroundColor: '#fff' }, liveChatTail: { position: 'absolute', width: 10, height: 10, left: 4, bottom: 1, borderLeftWidth: 2, borderBottomWidth: 2, borderColor: '#fff', backgroundColor: C.orange, transform: [{ rotate: '-45deg' }] },
   historyRow: { minHeight: 68, backgroundColor: C.cardAlt, borderRadius: 35, marginTop: 15, paddingHorizontal: 17, flexDirection: 'row', alignItems: 'center', gap: 15 }, historyGlyph: { fontSize: 24, color: C.muted }, historyAvatar: { width: 34, height: 42, alignItems: 'center', justifyContent: 'center' }, historyTitle: { color: C.pale, textAlign: 'right', fontFamily: 'Cairo_700Bold', fontSize: 15 }, historyDate: { color: C.muted, textAlign: 'right', fontFamily: 'Cairo_400Regular', fontSize: 13 }, empty: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 22 }, emptyText: { color: C.muted, textAlign: 'center', fontFamily: 'Cairo_400Regular', fontSize: 16, lineHeight: 25 },
   languageRow: { height: 52, flexDirection: 'row', alignItems: 'center', gap: 9, marginTop: 1, marginBottom: 10 }, languageButton: { flex: 1, height: 39, borderRadius: 13, backgroundColor: C.cardAlt, alignItems: 'center', justifyContent: 'center' }, languageLabel: { color: C.pale, fontFamily: 'Cairo_600SemiBold', fontSize: 15 }, swapButton: { width: 34, alignItems: 'center', justifyContent: 'center' }, swapGlyph: { color: C.pale, fontSize: 25 }, liveCard: { flex: 1, minHeight: 220, borderRadius: 28, backgroundColor: C.card, padding: 22 }, liveSource: { color: C.pale, fontFamily: 'Cairo_400Regular', fontSize: 22, lineHeight: 34, textAlign: 'right', marginTop: 7 }, liveTranslation: { color: C.amber, fontFamily: 'Cairo_600SemiBold', fontSize: 21, lineHeight: 34, textAlign: 'right', marginTop: 18 }, micHint: { color: C.muted, textAlign: 'center', fontFamily: 'Cairo_400Regular', fontSize: 12, minHeight: 22, marginTop: 7 }, micLarge: { width: 56, height: 56, borderRadius: 28, backgroundColor: C.amber, alignItems: 'center', justifyContent: 'center', alignSelf: 'center', marginBottom: 9 }, micListening: { backgroundColor: '#e97868' }, micLargeGlyph: { color: C.ink, fontSize: 24 },
+  assistantSurface: { backgroundColor: '#303030', paddingHorizontal: 16 },
+  assistantHeader: { minHeight: 54, flexDirection: 'row', gap: 10, alignItems: 'center', marginBottom: 6 },
+  assistantHeaderText: { flex: 1 },
+  assistantTitle: { color: '#F5F5F5', textAlign: 'right', fontFamily: 'Cairo_700Bold', fontSize: 19 },
+  assistantSecondary: { color: '#B7B7B7', textAlign: 'right', fontFamily: 'Cairo_400Regular', fontSize: 12 },
   assistantScroll: { flex: 1, minHeight: 0 },
-  assistantPanels: { flex: 1, minHeight: 0, gap: 10 },
-  assistantPanel: { flex: 1, minHeight: 0, paddingVertical: 10, paddingHorizontal: 12 },
-  assistantBatch: { borderRadius: 15, marginBottom: 7, padding: 7 },
-  oddAssistantBatch: { backgroundColor: C.cardAlt },
-  evenAssistantBatch: { backgroundColor: C.card },
-  assistantBatchNumber: { color: C.amber, textAlign: 'right', fontFamily: 'Cairo_600SemiBold', fontSize: 12 },
-  assistantSegment: { borderRadius: 9, borderWidth: 1, borderColor: 'transparent', paddingHorizontal: 5, paddingVertical: 3 },
-  highlightedSegment: { borderColor: C.amber, backgroundColor: C.bg },
-  assistantSegmentTranslation: { color: C.amber, textAlign: 'right', fontFamily: 'Cairo_600SemiBold', fontSize: 15, lineHeight: 24 },
-  assistantSources: { flexDirection: 'row-reverse', flexWrap: 'wrap', gap: 5 },
-  assistantSourceChip: { alignSelf: 'flex-end', backgroundColor: C.bg, borderRadius: 12, marginTop: 5, paddingHorizontal: 9, paddingVertical: 4 },
+  assistantPanels: { flex: 1, minHeight: 0, gap: 8 },
+  assistantPanel: { flex: 1, minHeight: 0 },
+  assistantDivider: { height: StyleSheet.hairlineWidth, backgroundColor: '#5A5A5A' },
+  assistantUtterance: { marginBottom: 16, gap: 4 },
+  highlightedSegment: { backgroundColor: '#FFBE6026' },
+  assistantOriginal: { color: '#FFBE60', fontSize: 14, lineHeight: 22 },
+  assistantPartial: { color: '#C5995B' },
+  assistantSegmentTranslation: { color: '#F5F5F5', fontSize: 18, lineHeight: 28 },
+  assistantArabic: { textAlign: 'right', writingDirection: 'rtl', fontFamily: 'Cairo_400Regular' },
+  assistantChinese: { textAlign: 'left', writingDirection: 'ltr' },
+  assistantTurn: { marginBottom: 16 },
+  chatText: { color: '#F5F5F5', textAlign: 'right', fontFamily: 'Cairo_400Regular', fontSize: 16, lineHeight: 26 },
+  assistantWaiting: { color: '#B7B7B7' },
+  assistantSources: { alignItems: 'flex-end' },
+  assistantSourceChip: { alignSelf: 'flex-end', maxWidth: '100%', paddingVertical: 4 },
   assistantSourceText: { color: C.amber, textAlign: 'right', fontFamily: 'Cairo_600SemiBold', fontSize: 12 },
   assistantMicRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 },
   highlightsBackdrop: { flex: 1, justifyContent: 'center', backgroundColor: '#0009', padding: 18 },
   highlightsCard: { maxHeight: '82%', backgroundColor: C.cardAlt, borderRadius: 24, padding: 15 },
-  highlightsScroll: { flexGrow: 0, flexShrink: 1 }, chatTranslation: { backgroundColor: C.card, borderRadius: 25, paddingHorizontal: 18, paddingVertical: 17, minHeight: 215 }, chatAssistant: { backgroundColor: '#464039', borderColor: '#9b782e', borderWidth: 1, borderRadius: 24, padding: 17, minHeight: 155 }, sectionLabel: { color: C.amber, textAlign: 'right', fontFamily: 'Cairo_600SemiBold', fontSize: 14, marginBottom: 8 }, chatText: { color: C.pale, textAlign: 'right', fontFamily: 'Cairo_400Regular', fontSize: 16, lineHeight: 26 }, assistantName: { color: C.amber, textAlign: 'right', fontFamily: 'Cairo_700Bold', fontSize: 18, marginBottom: 7 }, micSmall: { width: 46, height: 46, borderRadius: 23, backgroundColor: C.amber, alignItems: 'center', justifyContent: 'center', alignSelf: 'center', marginTop: 12 }, micSmallGlyph: { color: C.ink, fontSize: 22 }, messageBubble: { backgroundColor: C.cardAlt, borderRadius: 16, padding: 12, marginTop: 9 }, assistantMessage: { borderColor: '#9b782e', borderWidth: 1 }, actionRow: { flexDirection: 'row', gap: 9, marginTop: 8 }, actionChip: { flex: 1, minHeight: 40, borderRadius: 14, backgroundColor: '#454241', alignItems: 'center', justifyContent: 'center', paddingHorizontal: 8 }, actionChipText: { color: C.pale, fontFamily: 'Cairo_600SemiBold', fontSize: 12, textAlign: 'center' }, composer: { minHeight: 58, borderRadius: 29, backgroundColor: C.card, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 8, marginTop: 9 }, composerInput: { flex: 1, color: C.pale, textAlign: 'right', paddingHorizontal: 12, fontFamily: 'Cairo_400Regular', fontSize: 14, maxHeight: 90 }, sendCircle: { width: 44, height: 44, borderRadius: 22, backgroundColor: C.amber, alignItems: 'center', justifyContent: 'center' }, sendGlyph: { color: C.ink, fontSize: 23 }, errorText: { color: '#ff8d7b', fontSize: 12, textAlign: 'right', fontFamily: 'Cairo_400Regular' },
+  highlightsScroll: { flexGrow: 0, flexShrink: 1 },
+  sectionLabel: { color: C.amber, textAlign: 'right', fontFamily: 'Cairo_600SemiBold', fontSize: 14, marginBottom: 8 },
+  micSmall: { width: 46, height: 46, borderRadius: 23, backgroundColor: C.amber, alignItems: 'center', justifyContent: 'center', alignSelf: 'center', marginTop: 12 },
+  micSmallGlyph: { color: C.ink, fontSize: 22 },
+  actionRow: { flexDirection: 'row', gap: 9, marginTop: 8 }, actionChip: { flex: 1, minHeight: 40, borderRadius: 14, backgroundColor: '#454241', alignItems: 'center', justifyContent: 'center', paddingHorizontal: 8 }, actionChipText: { color: C.pale, fontFamily: 'Cairo_600SemiBold', fontSize: 12, textAlign: 'center' }, composer: { minHeight: 58, borderRadius: 29, backgroundColor: C.card, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 8, marginTop: 9 }, composerInput: { flex: 1, color: C.pale, textAlign: 'right', paddingHorizontal: 12, fontFamily: 'Cairo_400Regular', fontSize: 14, maxHeight: 90 }, sendCircle: { width: 44, height: 44, borderRadius: 22, backgroundColor: C.amber, alignItems: 'center', justifyContent: 'center' }, sendGlyph: { color: C.ink, fontSize: 23 }, errorText: { color: '#ff8d7b', fontSize: 12, textAlign: 'right', fontFamily: 'Cairo_400Regular' },
   textCard: { flex: 1, borderRadius: 28, backgroundColor: C.card, padding: 18 }, textInput: { flex: 1, color: C.pale, textAlign: 'right', fontFamily: 'Cairo_400Regular', fontSize: 20, lineHeight: 32 }, textMic: { width: 42, height: 42, borderRadius: 21, backgroundColor: C.amber, alignItems: 'center', justifyContent: 'center', alignSelf: 'flex-start' }, textResult: { maxHeight: 180, backgroundColor: C.cardAlt, borderRadius: 18, padding: 14, marginTop: 10 }, primaryButton: { backgroundColor: C.amber, borderRadius: 15, minHeight: 48, alignItems: 'center', justifyContent: 'center', marginTop: 13 }, primaryText: { color: C.ink, fontFamily: 'Cairo_700Bold', fontSize: 16 },
   formContent: { paddingBottom: 18 }, fieldWrap: { marginBottom: 15 }, fieldLabel: { color: C.pale, fontFamily: 'Cairo_700Bold', fontSize: 15, textAlign: 'right', marginBottom: 5 }, fieldInput: { minHeight: 48, borderRadius: 14, borderWidth: 1, borderColor: '#6b6663', backgroundColor: C.cardAlt, paddingHorizontal: 14, color: C.pale, fontFamily: 'Cairo_400Regular', fontSize: 15 }, multilineInput: { minHeight: 94, paddingTop: 12 }, assistantChoices: { gap: 9, paddingBottom: 15 }, assistantChoice: { backgroundColor: C.cardAlt, borderRadius: 14, borderWidth: 1, borderColor: '#66615e', paddingHorizontal: 12, paddingVertical: 10 }, selectedChoice: { borderColor: C.amber, borderWidth: 2 }, choiceText: { color: C.pale, fontFamily: 'Cairo_600SemiBold', fontSize: 14, textAlign: 'right' }, languageToggle: { flexDirection: 'row', gap: 10, marginBottom: 14 }, languageToggleItem: { flex: 1, minHeight: 43, borderRadius: 13, backgroundColor: C.cardAlt, alignItems: 'center', justifyContent: 'center', borderColor: '#66615e', borderWidth: 1 }, languageToggleActive: { borderColor: C.amber, borderWidth: 2 }, focusRow: { flexDirection: 'row', justifyContent: 'flex-start', gap: 9, marginBottom: 8 }, focusChip: { borderRadius: 12, borderWidth: 1, borderColor: '#6b6663', paddingHorizontal: 13, paddingVertical: 7 }, focusWrap: { flexWrap: 'wrap' }, focusOption: { flexDirection: 'row', alignItems: 'center', maxWidth: '100%', gap: 4 }, focusLabelChip: { flexShrink: 1 }, focusSelected: { backgroundColor: C.cardAlt, borderColor: C.amber }, focusText: { color: C.pale, fontFamily: 'Cairo_400Regular', fontSize: 13 },
   engineOption: { alignSelf: 'stretch' }, settingsCard: { alignItems: 'center', backgroundColor: C.card, borderRadius: 24, padding: 25, gap: 14, marginTop: 18 }, settingsTitle: { color: C.pale, fontFamily: 'Cairo_700Bold', fontSize: 24 }, settingsText: { color: C.muted, textAlign: 'center', fontFamily: 'Cairo_400Regular', fontSize: 14 }, modalBackdrop: { ...StyleSheet.absoluteFill, backgroundColor: '#0009', justifyContent: 'flex-end', zIndex: 9 }, modalCard: { backgroundColor: C.cardAlt, borderTopLeftRadius: 24, borderTopRightRadius: 24, padding: 22, gap: 9, paddingBottom: 36 }, modalOption: { padding: 14, backgroundColor: C.card, borderRadius: 13 }, warning: { backgroundColor: '#5b4037', paddingHorizontal: 12, paddingVertical: 7 }, warningText: { textAlign: 'right', color: '#ffcf9f', fontFamily: 'Cairo_400Regular', fontSize: 11 },
