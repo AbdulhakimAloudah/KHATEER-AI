@@ -14,7 +14,7 @@ function load(path, modules = {}, globals = {}) {
 
 const presentation = load('../lib/assistantPresentation.ts');
 const { sessionHighlights } = presentation;
-const { reviseUtterance, visibleUtterances, answerRowKey } = load('../lib/assistantRendering.ts');
+const { reviseUtterance, visibleUtterances, answerRowKey, isRepeatedFinal, sameTranscriptStructure } = load('../lib/assistantRendering.ts');
 
 test('speech corrections reuse the same row, and identical partials preserve its state', () => {
   let nextId = 0;
@@ -41,6 +41,21 @@ test('final text supplants its draft in place and receives each translation upda
   assert.equal(visibleUtterances([old, { ...final, translation: 'كم' }], null)[1].translation, 'كم');
   assert.equal(visibleUtterances([old, { ...final, translation: 'كم السعر؟' }], null)[1].translation, 'كم السعر؟');
   assert.equal(final.batch_number, 2);
+});
+
+test('a duplicate final callback is ignored while a fresh utterance may repeat the same phrase', () => {
+  assert.equal(isRepeatedFinal('مرحباً', 'مرحباً', null), true);
+  assert.equal(isRepeatedFinal('مرحباً', 'مرحباً', { id: 'new-utterance', text: 'مر' }), false);
+  assert.equal(isRepeatedFinal('مرحباً', 'كيف حالك؟', null), false);
+});
+
+test('translation chunks preserve source structure while insertions, ordering and batch assignment change it', () => {
+  const first = { id: 'old', batch_number: null, created_at: '1', translation: '' };
+  const second = { id: 'new', batch_number: 4, created_at: '2', translation: 'أهلاً' };
+  assert.equal(sameTranscriptStructure([first, second], [{ ...first, translation: 'مرحباً' }, second]), true);
+  assert.equal(sameTranscriptStructure([first, second], [{ ...first, batch_number: 3 }, second]), false);
+  assert.equal(sameTranscriptStructure([first, second], [second, first]), false);
+  assert.equal(sameTranscriptStructure([first], [first, second]), false);
 });
 
 test('a streaming answer and its stored reply use the same question identity', () => {

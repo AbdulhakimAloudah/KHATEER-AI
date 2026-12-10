@@ -15,7 +15,7 @@ import { addCustomFocus, focusLabel, hasFocus, suggestedFocus, toggleFocus, uniq
 import { useQwenSpeech } from './lib/qwenSpeech';
 import type { AssistantSource } from './lib/assistantTypes';
 import { pointKind, sessionHighlights } from './lib/assistantPresentation';
-import { answerRowKey, reviseUtterance, visibleUtterances, type UtteranceDraft } from './lib/assistantRendering';
+import { answerRowKey, isRepeatedFinal, reviseUtterance, sameTranscriptStructure, visibleUtterances, type UtteranceDraft } from './lib/assistantRendering';
 import { useFollowLatest } from './lib/useFollowLatest';
 import { clearDeletedSessions, pendingQuestions, storePendingQuestions } from './lib/sessionPending';
 import { ConversationIcon, ConversationSplit, LatestButton, RecordingButton } from './lib/assistantControls';
@@ -148,13 +148,7 @@ export default function App() {
     if (localSession && batches.isDiscarded(localSession.id)) return;
     const isAssistant = speechScreen.current === 'assistant';
     const pending = isAssistant ? assistantDraftRef.current : null;
-    if (text === savedFinalRef.current) {
-      if (pending) {
-        assistantDraftRef.current = null;
-        setAssistantDraft(null);
-      }
-      return;
-    }
+    if (isRepeatedFinal(savedFinalRef.current, text, pending)) return;
     savedFinalRef.current = text;
     if (isAssistant) {
       assistantDraftRef.current = null;
@@ -207,7 +201,7 @@ export default function App() {
       } catch (error) {
         if (localSession && batches.isDiscarded(localSession.id)) return;
         if (localSession ? sessionRef.current?.id === localSession.id : !sessionRef.current) {
-          updateTranslation('', '');
+          if (!localSession) updateTranslation('', '');
           setRecognitionError(error instanceof Error ? error.message : 'تعذّرت ترجمة العبارة.');
         }
       }
@@ -222,6 +216,7 @@ export default function App() {
   const displayPartial = (text: string) => {
     if (speechScreen.current === 'text') setManualText(text);
     else if (speechScreen.current === 'assistant') {
+      if (!text.trim()) return;
       const next = reviseUtterance(assistantDraftRef.current, text, uid);
       assistantDraftRef.current = next;
       setAssistantDraft(next);
@@ -640,6 +635,32 @@ const AssistantUtterance = memo(function AssistantUtterance({
   </View>;
 });
 
+const noSources: AssistantSource[] = [];
+
+function SourceButton({ sources, onOpen }: { sources: AssistantSource[]; onOpen: (sources: AssistantSource[]) => void }) {
+  if (!sources.length) return null;
+  return <Pressable accessibilityRole="button" accessibilityLabel={sources.length > 1 ? 'اختيار المصدر' : 'الانتقال إلى المصدر'} hitSlop={5}
+    onPress={() => onOpen(sources)} style={styles.sourceIconButton}><ConversationIcon name="link" /></Pressable>;
+}
+
+const AssistantTurn = memo(function AssistantTurn({ text, chatSize, copy, user, sources, onSources, onRetry }: {
+  text: string; chatSize: { fontSize: number; lineHeight: number }; copy: (text: string) => void;
+  user?: KhateerMessage; sources?: AssistantSource[]; onSources?: (sources: AssistantSource[]) => void;
+  onRetry?: (message: KhateerMessage) => void;
+}) {
+  return <View style={styles.assistantTurn}>
+    {!!user && <Text style={styles.assistantSecondary}>أنت</Text>}
+    <Text onLongPress={text ? () => copy(text) : undefined}
+      style={[styles.chatText, chatSize, !!user && styles.userQuestion, !text && styles.assistantWaiting]}>
+      {text || 'جارٍ إعداد الإجابة…'}
+    </Text>
+    {sources && onSources && <SourceButton sources={sources} onOpen={onSources} />}
+    {user && onRetry && <Pressable accessibilityRole="button" style={styles.assistantSourceChip} onPress={() => onRetry(user)}>
+      <Text style={styles.assistantSourceText}>إعادة المحاولة</Text>
+    </Pressable>}
+  </View>;
+});
+
 type AssistantConversationProps = {
   session: KhateerSession | null; assistant: KhateerAssistant; segments: KhateerSegment[]; messages: KhateerMessage[];
   draft: UtteranceDraft | null; font: ConversationFont; question: string; answering: boolean; answeringQuestionId?: string; answerDraft: string; summaryPending: boolean; analysisError: string;
@@ -664,32 +685,37 @@ function AssistantConversation({
   const copyActive = useRef(true);
   const [inputHeight, setInputHeight] = useState(40);
   const fontOffset = conversationFontOffset(font);
-  const chatSize = { fontSize: 16 + fontOffset, lineHeight: 26 + fontOffset };
+  const chatSize = useMemo(() => ({ fontSize: 16 + fontOffset, lineHeight: 26 + fontOffset }), [fontOffset]);
 
   const segmentPositions = useRef(new Map<string, number>());
   const pendingJump = useRef<string | null>(null);
-  const rows = useMemo(() => visibleUtterances(segments, draft), [segments, draft]);
-  const byId = useMemo(() => new Map(segments.map((segment) => [segment.id, segment])), [segments]);
+  const rows = useMemo(() => visibleUtterances(segments, null), [segments]);
+  const structure = useRef(segments);
+  if (!sameTranscriptStructure(structure.current, segments)) structure.current = segments;
+  const sourceSegments = structure.current;
+  const segmentIds = useMemo(() => new Set(sourceSegments.map(({ id }) => id)), [sourceSegments]);
+  const chosenSegments = sourceChoices ? new Map(segments.map((segment) => [segment.id, segment])) : null;
   const { answered, items } = useMemo(() => {
-    const batchDates = new Map(segments.flatMap((segment) =>
+    const batchDates = new Map(sourceSegments.flatMap((segment) =>
       segment.batch_number ? [[segment.batch_number, segment.created_at] as const] : []));
     const answered = new Set(messages.map((message) => message.assistant_meta?.reply_to));
     const comments = Object.entries(session?.assistant_memory?.batches ?? {})
       .flatMap(([number, entry]) => entry.status === 'finished' && entry.comment?.trim()
-        ? [{ key: 'comment-' + number, text: entry.comment, sources: entry.sources ?? [],
+        ? [{ key: 'comment-' + number, text: entry.comment, sources: entry.sources ?? noSources,
           date: entry.created_at ?? batchDates.get(Number(number)) ?? '', message: undefined }] : []);
     const turns = messages.map((message) => {
       const replyTo = message.assistant_meta?.reply_to;
       return { key: message.role === 'assistant' && replyTo ? answerRowKey(replyTo) : message.id,
-        text: message.content, sources: message.assistant_meta?.sources ?? [], date: message.created_at, message };
+        text: message.content, sources: message.assistant_meta?.sources ?? noSources, date: message.created_at, message };
     });
     return { answered, items: [...comments, ...turns].sort((a, b) => a.date.localeCompare(b.date)) };
-  }, [messages, segments, session?.assistant_memory]);
-  const highlights = sessionHighlights(session?.assistant_memory, session?.summary);
+  }, [messages, sourceSegments, session?.assistant_memory]);
+  const highlights = useMemo(() => sessionHighlights(session?.assistant_memory, session?.summary),
+    [session?.assistant_memory, session?.summary]);
   const pendingAnswer = answeringQuestionId && !answered.has(answeringQuestionId);
-  const turns = pendingAnswer ? [...items, {
-    key: answerRowKey(answeringQuestionId), text: answerDraft, sources: [], date: '', message: undefined,
-  }] : items;
+  const retryQuestion = useRef(onRetryQuestion);
+  retryQuestion.current = onRetryQuestion;
+  const retrySavedQuestion = useCallback((message: KhateerMessage) => retryQuestion.current(message), []);
 
   useEffect(() => {
     copyActive.current = true;
@@ -727,22 +753,25 @@ function AssistantConversation({
     segmentPositions.current.set(id, y);
     finishJump();
   }, [finishJump]);
-  const openSource = (source: AssistantSource) => {
+  const openSource = useCallback((source: AssistantSource) => {
     setSourceChoices(null);
     setHighlightsOpen(false);
     pendingJump.current = source.segment_id;
     finishJump();
-  };
-  const sourcesView = (sources: Array<AssistantSource | undefined>) => {
-    const available = [...new Map(sources.filter((source): source is AssistantSource => !!source && byId.has(source.segment_id))
-      .map((source) => [source.segment_id, source])).values()];
-    if (!available.length) return null;
-    const multiple = available.length > 1;
-    return <Pressable accessibilityRole="button" accessibilityLabel={multiple ? 'اختيار المصدر' : 'الانتقال إلى المصدر'} hitSlop={5}
-      onPress={() => multiple ? setSourceChoices(available) : openSource(available[0])} style={styles.sourceIconButton}>
-      <ConversationIcon name="link" />
-    </Pressable>;
-  };
+  }, [finishJump]);
+  const openSources = useCallback((available: AssistantSource[]) => {
+    if (available.length > 1) setSourceChoices(available);
+    else if (available[0]) openSource(available[0]);
+  }, [openSource]);
+  const availableSources = useCallback((sources: AssistantSource[]) => {
+    const seen = new Set<string>();
+    const filtered = sources.filter((source) => {
+      if (!source || !segmentIds.has(source.segment_id) || seen.has(source.segment_id)) return false;
+      seen.add(source.segment_id);
+      return true;
+    });
+    return filtered.length === sources.length ? sources : filtered;
+  }, [segmentIds]);
   const closeOverlay = () => {
     if (sourceChoices) setSourceChoices(null);
     else setHighlightsOpen(false);
@@ -750,6 +779,28 @@ function AssistantConversation({
   const copyFeedback = copyNotice ? <View pointerEvents="none" style={styles.copyNotice}>
     <Text accessibilityLiveRegion="polite" style={styles.actionChipText}>{copyNotice}</Text>
   </View> : null;
+
+  const sourceLanguage = session?.source_language;
+  const targetLanguage = session?.target_language;
+  const utteranceProps = useMemo(() => ({ sourceLanguage, targetLanguage, onPosition, onCopy: copy, fontOffset }),
+    [sourceLanguage, targetLanguage, onPosition, copy, fontOffset]);
+  const savedUtterances = useMemo(() => rows.map((row) =>
+    <AssistantUtterance key={row.id} {...row} {...utteranceProps}
+      highlightOpacity={highlight === row.id ? highlightOpacity : undefined} />
+  ), [rows, utteranceProps, highlight, highlightOpacity]);
+  // Keep the draft and its final form in the same keyed children array.
+  const transcriptRows = draft && !segmentIds.has(draft.id)
+    ? [...savedUtterances, <AssistantUtterance key={draft.id} {...draft} {...utteranceProps} partial translation="" />]
+    : savedUtterances;
+  const savedChatRows = useMemo(() => items.map((item) => {
+    const user = item.message?.role === 'user' ? item.message : undefined;
+    const retry = !answering && user?.assistant_meta?.version === 1 && !answered.has(user.id);
+    return <AssistantTurn key={item.key} text={item.text} chatSize={chatSize} copy={copy} user={user}
+      sources={availableSources(item.sources)} onSources={openSources} onRetry={retry ? retrySavedQuestion : undefined} />;
+  }), [items, copy, chatSize, openSources, availableSources, answered, answering, retrySavedQuestion]);
+  const chatRows = pendingAnswer ? [...savedChatRows,
+    <AssistantTurn key={answerRowKey(answeringQuestionId)} text={answerDraft} chatSize={chatSize} copy={copy} />,
+  ] : savedChatRows;
 
   return (
     <KeyboardAvoidingView style={[styles.standalone, styles.assistantSurface]} behavior={Platform.OS === 'web' ? undefined : 'padding'}>
@@ -764,10 +815,8 @@ function AssistantConversation({
       </View>
       <ConversationSplit transcript={<>
         <ScrollView {...transcript.scrollProps} style={styles.assistantScroll} keyboardShouldPersistTaps="always" removeClippedSubviews={false}>
-          {rows.map((row) => <AssistantUtterance key={row.id} {...row} highlightOpacity={highlight === row.id ? highlightOpacity : undefined}
-            sourceLanguage={session?.source_language} targetLanguage={session?.target_language}
-            onPosition={onPosition} onCopy={copy} fontOffset={fontOffset} />)}
-          {!rows.length && <Text style={styles.assistantSecondary}>ابدأ التحدث لعرض النص هنا.</Text>}
+          {transcriptRows}
+          {!transcriptRows.length && <Text style={styles.assistantSecondary}>ابدأ التحدث لعرض النص هنا.</Text>}
         </ScrollView>
         <View>
           <RecordingButton listening={listening} starting={starting} onMic={onMic} onStop={onStop} />
@@ -775,25 +824,11 @@ function AssistantConversation({
         </View>
       </>} assistant={<>
         <ScrollView {...conversation.scrollProps} style={styles.assistantScroll} contentContainerStyle={styles.chatScrollContent} keyboardShouldPersistTaps="always">
-          {turns.map((item) => {
-            const userMessage = item.message?.role === 'user' ? item.message : undefined;
-            return <View key={item.key} style={styles.assistantTurn}>
-              {!!userMessage && <Text style={styles.assistantSecondary}>أنت</Text>}
-              <Text onLongPress={item.text ? () => void copy(item.text) : undefined}
-                style={[styles.chatText, chatSize, userMessage && styles.userQuestion, !item.text && styles.assistantWaiting]}>
-                {item.text || 'جارٍ إعداد الإجابة…'}
-              </Text>
-              {sourcesView(item.sources)}
-              {!answering && userMessage?.assistant_meta?.version === 1 && !answered.has(userMessage.id) &&
-                <Pressable accessibilityRole="button" style={styles.assistantSourceChip} onPress={() => onRetryQuestion(userMessage)}>
-                  <Text style={styles.assistantSourceText}>إعادة المحاولة</Text>
-                </Pressable>}
-            </View>;
-          })}
+          {chatRows}
           {!!analysisError && <Pressable accessibilityRole="button" style={styles.assistantSourceChip} onPress={onRetryAnalysis}>
             <Text style={styles.assistantSourceText}>{analysisError} · إعادة المحاولة</Text>
           </Pressable>}
-          {!turns.length && !answering && !analysisError &&
+          {!chatRows.length && !answering && !analysisError &&
             <Text style={[styles.chatText, chatSize]}>ستظهر تعليقات المساعد هنا عندما توجد معلومة تستحق التوضيح.</Text>}
         </ScrollView>
         <LatestButton visible={!conversation.atLatest} label="العودة إلى أحدث الرسائل" onPress={conversation.returnToLatest} />
@@ -822,7 +857,7 @@ function AssistantConversation({
             <Text style={styles.sectionLabel}>{sourceChoices ? 'اختر المصدر' : 'أهم النقاط السابقة'}</Text>
             <ScrollView style={styles.highlightsScroll} keyboardShouldPersistTaps="handled">
               {sourceChoices ? sourceChoices.map((source) => {
-                const segment = byId.get(source.segment_id);
+                const segment = chosenSegments?.get(source.segment_id);
                 if (!segment) return null;
                 const snippet = source.quote || segment.source_text;
                 return <Pressable key={source.segment_id} accessibilityRole="button" onPress={() => openSource(source)} style={styles.sourceChoice}>
@@ -837,7 +872,7 @@ function AssistantConversation({
                 {highlights.points.map((point) => <View key={point.id} style={styles.assistantTurn}>
                   <Text style={styles.assistantSecondary}>{pointKind[point.kind]}{point.updated ? ' · أحدث معلومة' : ''}</Text>
                   <Text onLongPress={() => void copy(point.text)} style={[styles.chatText, chatSize]}>{point.text}</Text>
-                  {sourcesView([point.source])}
+                  {point.source && <SourceButton sources={availableSources([point.source])} onOpen={openSources} />}
                 </View>)}
                 {!highlights.summary && !highlights.points.length && <Text style={[styles.chatText, chatSize]}>
                   {summaryPending ? 'جارٍ إعداد ملخص الجلسة…' : 'لا توجد نقاط محفوظة بعد.'}
