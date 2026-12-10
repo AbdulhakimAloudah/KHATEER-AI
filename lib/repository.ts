@@ -1,9 +1,11 @@
 import { supabase } from './supabase';
 import { ensureSupabaseSession } from './cloud';
 import type { AssistantMemory, AssistantSource } from './assistantTypes';
+import { deletionJournal, pendingSessionIds, rememberDeletion } from './sessionPending';
 
 export type KhateerAssistant = { id: string; name: string; description: string; duties: string; skills: string[]; builtin?: boolean };
-export type KhateerSession = { id: string; title: string; context: string; assistant_id: string; source_language: string; target_language: string; focus: string[]; summary: string; created_at: string; updated_at: string; assistant_memory?: AssistantMemory };
+export type KhateerSession = { id: string; owner_id: string; title: string; context: string; assistant_id: string; source_language: string; target_language: string; focus: string[]; summary: string; created_at: string; updated_at: string; assistant_memory?: AssistantMemory };
+export type SessionDeletionTarget = Pick<KhateerSession, 'id' | 'owner_id'> | 'all';
 export type KhateerSegment = { id: string; source_text: string; translation: string; explanation: string; created_at: string; batch_number?: number | null };
 export type KhateerMessage = { id: string; role: 'user' | 'assistant'; content: string; created_at: string; assistant_meta?: { version?: number; reply_to?: string; sources?: AssistantSource[]; usage?: Record<string, number> } };
 
@@ -36,12 +38,60 @@ export async function addAssistant(item: Omit<KhateerAssistant, 'id' | 'builtin'
 }
 export async function listSessions(): Promise<KhateerSession[]> {
   const user = await ownerId();
-  const result = await supabase.from('khateer_sessions').select('id,title,context,assistant_id,source_language,target_language,focus,summary,created_at,updated_at').eq('owner_id', user).order('updated_at', { ascending: false });
+  const result = await supabase.from('khateer_sessions').select('id,owner_id,title,context,assistant_id,source_language,target_language,focus,summary,created_at,updated_at').eq('owner_id', user).order('updated_at', { ascending: false });
   return (check(result) as KhateerSession[]).map((item) => ({ ...item, context: item.context ?? '', focus: item.focus ?? [], summary: item.summary ?? '' }));
 }
 export async function getSession(id: string): Promise<KhateerSession> {
   const user = await ownerId();
   return check(await supabase.from('khateer_sessions').select('*').eq('id', id).eq('owner_id', user).single()) as KhateerSession;
+}
+
+async function ownedSessionIds(owner: string, candidates: string[]) {
+  const found = new Set<string>();
+  for (let offset = 0; offset < candidates.length; offset += 75) {
+    const rows = check(await supabase.from('khateer_sessions').select('id').eq('owner_id', owner)
+      .in('id', candidates.slice(offset, offset + 75))) as { id: string }[];
+    for (const { id } of rows) found.add(id);
+  }
+  return found;
+}
+
+async function deletionOwner() {
+  const auth = await supabase.auth.getSession();
+  if (auth.error) throw auth.error;
+  return auth.data.session?.user.id;
+}
+
+export async function confirmedMissingSessions(owner: string): Promise<string[]> {
+  const pending = deletionJournal(owner);
+  if (!pending.length || await deletionOwner() !== owner) return [];
+  const present = await ownedSessionIds(owner, pending);
+  if (await deletionOwner() !== owner) return [];
+  return pending.filter((id) => !present.has(id));
+}
+
+export async function deleteSavedSessions(target: SessionDeletionTarget, history: KhateerSession[]) {
+  const owner = await deletionOwner();
+  if (!owner) throw new Error('تعذّر التحقق من حسابك. افتح التطبيق مجدداً وحاول مرة أخرى.');
+  if (target !== 'all' && target.owner_id !== owner) throw new Error('هذه الجلسة لا تتبع حسابك الحالي.');
+
+  const ids = new Set<string>();
+  if (target === 'all') {
+    for (const session of history) if (session.owner_id === owner) ids.add(session.id);
+    for (const id of deletionJournal(owner)) ids.add(id);
+    const candidates = [...pendingSessionIds()].filter((id) => !ids.has(id));
+    for (const id of await ownedSessionIds(owner, candidates)) ids.add(id);
+  } else ids.add(target.id);
+
+  // Record only ownership-verified IDs so an interrupted response can be reconciled on next launch.
+  rememberDeletion(owner, [...ids]);
+  const deletion = supabase.from('khateer_sessions').delete({ count: 'exact' }).eq('owner_id', owner);
+  const { count, error } = await (target === 'all' ? deletion : deletion.eq('id', target.id));
+  if (error || count === null || count === undefined || await deletionOwner() !== owner) {
+    throw new Error('تحقق من الاتصال وحاول مرة أخرى.');
+  }
+  // Zero is an idempotent receipt for an already absent, previously verified session.
+  return { owner, ids: [...ids], count };
 }
 
 export async function sealBatch(sessionId: string, segmentIds: string[]): Promise<number> {

@@ -10,6 +10,7 @@ function fixture() {
   const timers = new Map();
   const analyzed = [];
   const errors = [];
+  const memories = [];
   let nextTimer = 0;
   let clock = 0;
   let network = true;
@@ -40,6 +41,7 @@ function fixture() {
   };
   const sandbox = {
     Error,
+    AbortController,
     localStorage: storage,
     setTimeout(callback, inMs) { timers.set(++nextTimer, { callback, at: clock + inMs }); return nextTimer; },
     clearTimeout(id) { timers.delete(id); },
@@ -54,11 +56,11 @@ function fixture() {
   }
   const types = load('../lib/assistantTypes.ts');
   const module = load('../lib/assistantBatches.ts', {
-    './assistantTypes': types, './repository': repo, './cloud': cloud,
+    './assistantTypes': types, './repository': repo, './cloud': cloud, './sessionPending': load('../lib/sessionPending.ts'),
   });
   const assistant = { id: 'business' };
   const create = () => module.createAssistantBatches({
-    onNumber: () => {}, onMemory: () => {}, onError: (_, error) => errors.push(error),
+    onNumber: () => {}, onMemory: (id) => memories.push(id), onError: (_, error) => errors.push(error),
   });
   async function advance(ms) {
     const until = clock + ms;
@@ -74,7 +76,7 @@ function fixture() {
     await new Promise(setImmediate);
   }
   return {
-    create, saved, analyzed, errors, advance, types, assistant,
+    create, saved, analyzed, errors, memories, advance, types, assistant, outbox, repo, cloud,
     setNetwork: (active) => { network = active; },
     capture: (batcher, id) => batcher.capture('session', { id, source_text: id, translation: '', explanation: '', created_at: 'date' }, assistant),
   };
@@ -130,4 +132,54 @@ test('the maximum wait seals a draft even while final phrases keep arriving', as
   await f.advance(1);
   assert.deepEqual(f.analyzed, [1]);
   assert.equal(f.saved.size, 3);
+});
+
+test('a confirmed deletion aborts analysis and drops late results while other sessions still sync', async () => {
+  const f = fixture();
+  let unblock;
+  let analysisSignal;
+  const analyze = f.cloud.analyzeSavedBatch;
+  f.cloud.analyzeSavedBatch = (id, number, profile, signal) => {
+    if (id !== 'session') return analyze(id, number, profile, signal);
+    analysisSignal = signal;
+    return new Promise((resolve) => { unblock = resolve; });
+  };
+  const worker = f.create();
+  f.capture(worker, 'old');
+  worker.flush('session', f.assistant);
+  await f.advance(0);
+  assert.equal(analysisSignal.aborted, false);
+  worker.discard('session');
+  f.outbox.delete('khateer.assistant.pending.session');
+  unblock({ memory: { batches: {} } });
+  await f.advance(0);
+  assert.equal(analysisSignal.aborted, true);
+  assert.deepEqual(f.memories, []);
+  assert.deepEqual(f.errors, []);
+  await worker.translated('session', { id: 'old', translation: 'late' });
+  worker.retry('session', f.assistant);
+  worker.resume({ id: 'session' }, [], f.assistant);
+  assert.equal(f.outbox.has('khateer.assistant.pending.session'), false);
+  worker.capture('other', { id:'kept', source_text:'valid', translation:'', explanation:'', created_at:'date' }, f.assistant);
+  worker.flush('other', f.assistant);
+  await f.advance(0);
+  assert.deepEqual(f.memories, ['other']);
+});
+
+test('late original saves cannot seal a batch after the parent session is deleted', async () => {
+  const f = fixture();
+  const worker = f.create();
+  let finish;
+  let seals = 0;
+  f.repo.addSegment = () => new Promise((resolve) => { finish = resolve; });
+  f.repo.sealBatch = () => { seals++; };
+  f.capture(worker, 'old');
+  worker.flush('session', f.assistant);
+  await f.advance(0);
+  worker.discard('session');
+  f.outbox.delete('khateer.assistant.pending.session');
+  finish();
+  await f.advance(0);
+  assert.equal(seals, 0);
+  assert.equal(f.outbox.has('khateer.assistant.pending.session'), false);
 });

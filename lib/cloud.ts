@@ -3,6 +3,11 @@ import { fetch as expoFetch } from 'expo/fetch';
 import type { KhateerAssistant, KhateerMessage } from './repository';
 import type { AssistantMemory } from './assistantTypes';
 import { readSse } from '../supabase/functions/_shared/sse';
+import { questionSearchKey } from './sessionPending';
+
+function requireActive(signal?: AbortSignal) {
+  if (signal?.aborted) throw new Error('حُذفت الجلسة.');
+}
 
 export async function ensureSupabaseSession() {
   const current = await supabase.auth.getSession();
@@ -22,14 +27,15 @@ type AssistantPayload = {
   history?: Array<{ role: 'user' | 'assistant'; content: string }>;
 };
 
-export async function assistantRequest(payload: AssistantPayload): Promise<string> {
-  const data = await invokeAssistant<{ answer?: string }>(payload);
+export async function assistantRequest(payload: AssistantPayload, signal?: AbortSignal): Promise<string> {
+  const data = await invokeAssistant<{ answer?: string }>(payload, signal);
   if (typeof data?.answer !== 'string') throw new Error('أعاد المساعد رداً غير مكتمل.');
   return data.answer;
 }
 
-async function invokeAssistant<T>(payload: object): Promise<T> {
-  const { data, error } = await supabase.functions.invoke<T>('assistant', { body: payload });
+async function invokeAssistant<T>(payload: object, signal?: AbortSignal): Promise<T> {
+  requireActive(signal);
+  const { data, error } = await supabase.functions.invoke<T>('assistant', { body: payload, signal });
   if (error) {
     if (error.context instanceof Response) {
       const detail = await error.context.json().catch(() => null) as { error?: string } | null;
@@ -41,17 +47,19 @@ async function invokeAssistant<T>(payload: object): Promise<T> {
   return data;
 }
 
-export const analyzeSavedBatch = (sessionId: string, batchNumber: number, assistant: KhateerAssistant) =>
-  invokeAssistant<{ memory: AssistantMemory; usage: Record<string, number> }>({ mode: 'analyze_saved', sessionId, batchNumber, assistant });
+export const analyzeSavedBatch = (sessionId: string, batchNumber: number, assistant: KhateerAssistant, signal?: AbortSignal) =>
+  invokeAssistant<{ memory: AssistantMemory; usage: Record<string, number> }>({ mode: 'analyze_saved', sessionId, batchNumber, assistant }, signal);
 type SavedAnswerPage = { reply?: KhateerMessage; nextOffset?: number; usage: Record<string, number> };
 
-async function streamAnswerPage(payload: object, onDraft: (text: string) => void): Promise<SavedAnswerPage> {
+async function streamAnswerPage(payload: object, onDraft: (text: string) => void, signal?: AbortSignal): Promise<SavedAnswerPage> {
   const url = process.env.EXPO_PUBLIC_SUPABASE_URL;
   const key = process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
   const session = await ensureSupabaseSession();
+  requireActive(signal);
   if (!url || !key || !session?.access_token) throw new Error('تعذّر إنشاء اتصال آمن.');
   const response = await expoFetch(`${url}/functions/v1/assistant`, {
     method: 'POST',
+    signal,
     headers: { apikey: key, Authorization: `Bearer ${session.access_token}`, 'Content-Type': 'application/json', Accept: 'text/event-stream, application/json' },
     body: JSON.stringify({ ...payload, stream: true }),
   });
@@ -63,6 +71,7 @@ async function streamAnswerPage(payload: object, onDraft: (text: string) => void
   if (!response.body) throw new Error('تعذّر بدء بث الإجابة.');
   const outcome: { page?: SavedAnswerPage } = {};
   await readSse(response.body, ({ event, data }) => {
+    requireActive(signal);
     if (event === 'draft') {
       const { text } = JSON.parse(data);
       if (typeof text === 'string') onDraft(text);
@@ -76,13 +85,15 @@ async function streamAnswerPage(payload: object, onDraft: (text: string) => void
   return outcome.page;
 }
 
-export async function askSavedQuestion(sessionId: string, questionId: string, assistant: KhateerAssistant, onDraft: (text: string) => void) {
-  const key = `khateer.assistant.search.${sessionId}.${questionId}`;
+export async function askSavedQuestion(sessionId: string, questionId: string, assistant: KhateerAssistant, onDraft: (text: string) => void, signal?: AbortSignal) {
+  requireActive(signal);
+  const key = questionSearchKey(sessionId, questionId);
   let searchOffset = Number(localStorage.getItem(key) ?? '0');
   while (true) {
     const data = await streamAnswerPage({
       mode: 'question_saved', sessionId, questionId, assistant, searchOffset,
-    }, onDraft);
+    }, onDraft, signal);
+    requireActive(signal);
     if (data.reply?.role === 'assistant' && typeof data.reply.content === 'string'
       && data.reply.assistant_meta?.reply_to === questionId) {
       localStorage.removeItem(key);
@@ -116,15 +127,17 @@ function splitInterpretation(value: string): InterpretationResult {
   return { translation: value.slice(0, match.index).trim(), explanation: value.slice(match.index + match[0].length).trim() };
 }
 
-export async function streamInterpretation(input: Interpretation, onUpdate: (translation: string, explanation: string) => void): Promise<InterpretationResult> {
+export async function streamInterpretation(input: Interpretation, onUpdate: (translation: string, explanation: string) => void, signal?: AbortSignal): Promise<InterpretationResult> {
   const url = process.env.EXPO_PUBLIC_SUPABASE_URL;
   const key = process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
   if (!url || !key) throw new Error('إعداد اتصال Supabase غير مكتمل.');
   const session = await ensureSupabaseSession();
+  requireActive(signal);
   if (!session?.access_token) throw new Error('تعذّر إنشاء اتصال آمن.');
   const fetchInterpretation = input.translationOnly ? expoFetch : fetch;
   const response = await fetchInterpretation(`${url}/functions/v1/assistant`, {
     method: 'POST',
+    signal,
     headers: { apikey: key, Authorization: `Bearer ${session.access_token}`, 'Content-Type': 'application/json', Accept: 'text/event-stream, application/json' },
     body: JSON.stringify({ mode: 'interpret', ...input, stream: true }),
   });

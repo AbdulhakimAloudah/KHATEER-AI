@@ -133,6 +133,7 @@ test('the app receives translation and question drafts on independent open strea
   const storage = new Map();
   const { askSavedQuestion, streamInterpretation } = load('../lib/cloud.ts', {
     './supabase': { supabase: { auth: { getSession: async () => ({ data: { session: { access_token: 'session' } } }) } } },
+    './sessionPending': load('../lib/sessionPending.ts'),
     '../supabase/functions/_shared/sse': sse,
     'expo/fetch': { fetch: async (_, options) => {
       const { mode } = JSON.parse(options.body);
@@ -164,4 +165,31 @@ test('the app receives translation and question drafts on independent open strea
   write('result', { reply: { id: 'reply', role: 'assistant', content: quote, assistant_meta: { reply_to: questionId } } });
   chat.close();
   assert.equal((await question).reply.content, quote);
+});
+
+test('a late answer page after deletion cannot save its search cursor or request another page', async () => {
+  const controller = new AbortController();
+  const writes = [];
+  let requests = 0;
+  let respond;
+  const { askSavedQuestion } = load('../lib/cloud.ts', {
+    './supabase': { supabase: { auth: { getSession: async () => ({ data: { session: { access_token: 'test' } } }) } } },
+    './sessionPending': load('../lib/sessionPending.ts'),
+    'expo/fetch': { fetch: (_, options) => {
+      assert.equal(options.signal, controller.signal);
+      requests++;
+      return new Promise((resolve) => { respond = resolve; });
+    } },
+  }, {
+    process: { env: { EXPO_PUBLIC_SUPABASE_URL: 'https://db.test', EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY: 'key' } },
+    localStorage: { getItem: () => null, setItem: (...values) => writes.push(values) },
+  });
+  const answer = askSavedQuestion('removed', 'question', {}, () => {}, controller.signal);
+  const rejected = assert.rejects(answer, /حُذفت الجلسة/);
+  await new Promise(setImmediate);
+  controller.abort();
+  respond(Response.json({ nextOffset: 32 }));
+  await rejected;
+  assert.deepEqual(writes, []);
+  assert.equal(requests, 1);
 });

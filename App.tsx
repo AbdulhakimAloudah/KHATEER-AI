@@ -8,8 +8,8 @@ import {
   SafeAreaView, Share, StatusBar as NativeStatusBar, StyleSheet, Text, TextInput, View,
 } from 'react-native';
 import { askSavedQuestion, assistantRequest, ensureSupabaseSession, streamInterpretation } from './lib/cloud';
-import { addAssistant, addMessage, createSession, getAssistant, getSession, listAssistants, listMessages, listSegments, listSessions, updateSession } from './lib/repository';
-import type { KhateerAssistant, KhateerMessage, KhateerSegment, KhateerSession } from './lib/repository';
+import { addAssistant, addMessage, confirmedMissingSessions, createSession, deleteSavedSessions, getAssistant, getSession, listAssistants, listMessages, listSegments, listSessions, updateSession } from './lib/repository';
+import type { KhateerAssistant, KhateerMessage, KhateerSegment, KhateerSession, SessionDeletionTarget } from './lib/repository';
 import { createAssistantBatches } from './lib/assistantBatches';
 import { addCustomFocus, focusLabel, hasFocus, suggestedFocus, toggleFocus, uniqueFocus, withoutFocus } from './lib/sessionFocus';
 import { useQwenSpeech } from './lib/qwenSpeech';
@@ -17,10 +17,11 @@ import type { AssistantSource } from './lib/assistantTypes';
 import { pointKind, sessionHighlights } from './lib/assistantPresentation';
 import { answerRowKey, reviseUtterance, visibleUtterances, type UtteranceDraft } from './lib/assistantRendering';
 import { useFollowLatest } from './lib/useFollowLatest';
+import { clearDeletedSessions, pendingQuestions, storePendingQuestions } from './lib/sessionPending';
 import { ConversationIcon, ConversationSplit, LatestButton, RecordingButton } from './lib/assistantControls';
 import { conversationFontOffset, fontOptions, readConversationFont, saveConversationFont, type ConversationFont } from './lib/assistantPreferences';
 
-type Screen = 'home' | 'assistants' | 'history' | 'live' | 'assistant' | 'text' | 'newSession' | 'settings' | 'addAssistant';
+type Screen = 'home' | 'assistants' | 'history' | 'live' | 'assistant' | 'text' | 'newSession' | 'settings' | 'savedData' | 'addAssistant';
 type Language = 'ar-SA' | 'zh-CN';
 type SpeechEngine = 'phone' | 'qwen';
 const speechEngineKey = 'khateer.speechEngine';
@@ -37,13 +38,6 @@ const uid = () => 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (char)
   return (char === 'x' ? random : (random & 0x3) | 0x8).toString(16);
 });
 const formatDate = (value: string) => new Date(value).toLocaleDateString('en-CA');
-const pendingQuestionKey = (id: string) => `khateer.assistant.questions.${id}`;
-const pendingQuestions = (id: string): KhateerMessage[] => JSON.parse(localStorage.getItem(pendingQuestionKey(id)) ?? '[]');
-function storePendingQuestions(id: string, messages: KhateerMessage[]) {
-  if (messages.length) localStorage.setItem(pendingQuestionKey(id), JSON.stringify(messages));
-  else localStorage.removeItem(pendingQuestionKey(id));
-}
-
 export default function App() {
   const [fontsLoaded] = useFonts({ Cairo_400Regular, Cairo_600SemiBold, Cairo_700Bold });
   const [screen, setScreen] = useState<Screen>('home');
@@ -54,6 +48,10 @@ export default function App() {
   const speechScreen = useRef<Screen>('home');
   const [assistants, setAssistants] = useState<KhateerAssistant[]>(builtIns);
   const [sessions, setSessions] = useState<KhateerSession[]>([]);
+  const [deleting, setDeleting] = useState<SessionDeletionTarget | null>(null);
+  const deletionInFlight = useRef<SessionDeletionTarget | null>(null);
+  const creatingSession = useRef(false);
+  const catalogRevision = useRef(0);
   const [currentSession, setCurrentSession] = useState<KhateerSession | null>(null);
   const [segments, setSegments] = useState<KhateerSegment[]>([]);
   const [messages, setMessages] = useState<KhateerMessage[]>([]);
@@ -112,15 +110,30 @@ export default function App() {
     onError: (id, message) => { if (sessionRef.current?.id === id) setAnalysisError(message); },
   }));
 
-  useEffect(() => { sessionRef.current = currentSession; }, [currentSession]);
   useEffect(() => { languageRef.current = sourceLanguage; }, [sourceLanguage]);
   useEffect(() => {
     let active = true;
     (async () => {
       try {
-        await ensureSupabaseSession();
+        const revision = catalogRevision.current;
+        const account = await ensureSupabaseSession();
+        const owner = account?.user.id;
+        if (owner) {
+          try {
+            const missing = await confirmedMissingSessions(owner);
+            if (active) {
+              for (const id of missing) batches.discard(id);
+              clearDeletedSessions(owner, missing);
+            }
+          } catch {
+            // Preserve the journal when the server cannot verify absence.
+          }
+        }
         const [custom, stored] = await Promise.all([listAssistants(), listSessions()]);
-        if (active) { setAssistants([...builtIns, ...custom]); setSessions(stored); }
+        if (active) {
+          setAssistants([...builtIns, ...custom]);
+          if (catalogRevision.current === revision) setSessions(stored.filter((item) => !batches.isDiscarded(item.id)));
+        }
       } catch (error) {
         if (active) setBackendError(error instanceof Error ? error.message : 'تعذّر الاتصال بـ Supabase.');
       }
@@ -131,6 +144,8 @@ export default function App() {
   const persistFinalText = (value: string) => {
     const text = value.trim();
     if (!text) return;
+    const localSession = sessionRef.current;
+    if (localSession && batches.isDiscarded(localSession.id)) return;
     const isAssistant = speechScreen.current === 'assistant';
     const pending = isAssistant ? assistantDraftRef.current : null;
     if (text === savedFinalRef.current) {
@@ -144,7 +159,6 @@ export default function App() {
     if (isAssistant) {
       assistantDraftRef.current = null;
     } else setDraft('');
-    const localSession = sessionRef.current;
     const nextSegments = [...currentSegmentsRef.current];
     const segment: KhateerSegment = { id: pending?.id ?? uid(), source_text: text, translation: '', explanation: '', created_at: new Date().toISOString() };
     nextSegments.push(segment);
@@ -162,7 +176,7 @@ export default function App() {
     queuedTranslations.current += 1;
     setBusy(true);
     const updateTranslation = (tr: string, ex: string) => {
-      if (localSession ? sessionRef.current?.id !== localSession.id : Boolean(sessionRef.current)) return;
+      if (localSession ? batches.isDiscarded(localSession.id) || sessionRef.current?.id !== localSession.id : Boolean(sessionRef.current)) return;
       const shown = currentSegmentsRef.current.find((item) => item.id === segment.id);
       if (!shown || (localSession && shown.translation === tr && shown.explanation === ex)) return;
       currentSegmentsRef.current = currentSegmentsRef.current.map((item) => item.id === segment.id ? { ...item, translation: tr, explanation: ex } : item);
@@ -174,13 +188,15 @@ export default function App() {
     };
     const request = queueRef.current.then(async () => {
       try {
+        if (localSession && batches.isDiscarded(localSession.id)) return;
         const result = await streamInterpretation({
           text, transcript: previousContext, context: [localSession?.context, previousContext].filter(Boolean).join('\n'),
           assistant: profile,
           sourceLanguage: languageName(from), targetLanguage: languageName(to),
           focus: localSession?.focus ?? [],
           translationOnly: !!localSession,
-        }, updateTranslation);
+        }, updateTranslation, localSession ? batches.signal(localSession.id) : undefined);
+        if (localSession && batches.isDiscarded(localSession.id)) return;
         updateTranslation(result.translation, result.explanation);
         if (localSession) {
           void batches.translated(localSession.id, { ...segment, ...result }).catch(() => {
@@ -189,6 +205,7 @@ export default function App() {
           setSessions((items) => items.map((item) => item.id === localSession.id ? { ...item, updated_at: new Date().toISOString() } : item));
         }
       } catch (error) {
+        if (localSession && batches.isDiscarded(localSession.id)) return;
         if (localSession ? sessionRef.current?.id === localSession.id : !sessionRef.current) {
           updateTranslation('', '');
           setRecognitionError(error instanceof Error ? error.message : 'تعذّرت ترجمة العبارة.');
@@ -289,7 +306,9 @@ export default function App() {
     setSourceLanguage('zh-CN'); setTargetLanguage('ar-SA'); setScreen('newSession');
   };
   const beginSession = async () => {
+    if (deletionInFlight.current === 'all' || creatingSession.current) return;
     if (!sessionTitle.trim()) { Alert.alert('اسم الجلسة مطلوب', 'اكتب اسماً قصيراً للجلسة قبل البدء.'); return; }
+    creatingSession.current = true;
     setBusy(true);
     try {
       const session = await createSession({ title: sessionTitle.trim(), context: sessionContext.trim(), assistant_id: assistantChoice.id, source_language: sourceLanguage, target_language: targetLanguage, focus });
@@ -298,12 +317,18 @@ export default function App() {
       setAnalysisError(''); setAnswering(false); setAnswerDraft(''); setSummaryPending(false); setQuestion('');
       setTranslation(''); setExplanation(''); setDraft(''); savedFinalRef.current = ''; setSessions((items) => [session, ...items]); setScreen('assistant');
     } catch (error) { Alert.alert('تعذّر حفظ الجلسة', error instanceof Error ? error.message : 'تحقق من الإنترنت وحاول مجدداً.'); }
-    finally { setBusy(false); }
+    finally { creatingSession.current = false; setBusy(false); }
+  };
+  const sessionUnavailable = (id: string) => {
+    const target = deletionInFlight.current;
+    return batches.isDiscarded(id) || target === 'all' || target?.id === id;
   };
   const openSession = async (session: KhateerSession) => {
+    if (sessionUnavailable(session.id)) return;
     setBusy(true);
     try {
       const [fresh, remoteParts, remoteChat] = await Promise.all([getSession(session.id), listSegments(session.id), listMessages(session.id)]);
+      if (sessionUnavailable(session.id)) return;
       const byId = new Map(remoteParts.map((part) => [part.id, part]));
       for (const part of batches.localSegments(session.id)) {
         const remote = byId.get(part.id);
@@ -323,7 +348,9 @@ export default function App() {
       setExplanation(parts.map((item) => item.explanation).filter(Boolean).join('\n\n'));
       savedFinalRef.current = ''; setDraft(''); setScreen('assistant');
       batches.resume(fresh, parts, profile);
-    } catch (error) { Alert.alert('تعذّر فتح الجلسة', error instanceof Error ? error.message : 'حاول مرة أخرى.'); }
+    } catch (error) {
+      if (!sessionUnavailable(session.id)) Alert.alert('تعذّر فتح الجلسة', error instanceof Error ? error.message : 'حاول مرة أخرى.');
+    }
     finally { setBusy(false); }
   };
   const saveCustomAssistant = async () => {
@@ -343,29 +370,31 @@ export default function App() {
     finally { setBusy(false); }
   };
   const answerQuestion = async (session: KhateerSession, userMessage: KhateerMessage) => {
-    if (inFlightQuestions.current.has(session.id)) return;
+    if (sessionUnavailable(session.id) || inFlightQuestions.current.has(session.id)) return;
     inFlightQuestions.current.set(session.id, userMessage.id);
     setAnswerDraft('');
     setAnswering(true);
     try {
       await addMessage(session.id, userMessage);
+      if (batches.isDiscarded(session.id)) return;
       storePendingQuestions(session.id, pendingQuestions(session.id).filter((message) => message.id !== userMessage.id));
       await batches.syncOriginals(session.id);
+      if (batches.isDiscarded(session.id)) return;
       const { reply } = await askSavedQuestion(session.id, userMessage.id, getAssistant(session.assistant_id, assistants), (text) => {
-        if (sessionRef.current?.id === session.id) setAnswerDraft(text);
-      });
-      if (sessionRef.current?.id === session.id && !currentMessagesRef.current.some((message) => message.id === reply.id)) {
+        if (!batches.isDiscarded(session.id) && sessionRef.current?.id === session.id) setAnswerDraft(text);
+      }, batches.signal(session.id));
+      if (!batches.isDiscarded(session.id) && sessionRef.current?.id === session.id && !currentMessagesRef.current.some((message) => message.id === reply.id)) {
         currentMessagesRef.current = [...currentMessagesRef.current, reply]; setMessages(currentMessagesRef.current);
       }
     } catch (error) {
-      if (sessionRef.current?.id === session.id) Alert.alert('تعذّر الحصول على إجابة', error instanceof Error ? error.message : 'تحقق من الإنترنت.');
+      if (!batches.isDiscarded(session.id) && sessionRef.current?.id === session.id) Alert.alert('تعذّر الحصول على إجابة', error instanceof Error ? error.message : 'تحقق من الإنترنت.');
     } finally {
       inFlightQuestions.current.delete(session.id);
       if (sessionRef.current?.id === session.id) { setAnswering(false); setAnswerDraft(''); }
     }
   };
   const askAssistant = () => {
-    if (!question.trim() || !currentSession || inFlightQuestions.current.has(currentSession.id)) return;
+    if (!question.trim() || !currentSession || sessionUnavailable(currentSession.id) || inFlightQuestions.current.has(currentSession.id)) return;
     const message: KhateerMessage = { id: uid(), role: 'user', content: question.trim(), created_at: new Date().toISOString(), assistant_meta: { version: 1 } };
     try { storePendingQuestions(currentSession.id, [...pendingQuestions(currentSession.id), message]); }
     catch { Alert.alert('تعذّر حفظ السؤال على الجهاز.'); return; }
@@ -373,15 +402,17 @@ export default function App() {
     void answerQuestion(currentSession, message);
   };
   const summarize = async () => {
-    if (!currentSession || legacySummaryEligible.current !== currentSession.id || inFlightSummaries.current.has(currentSession.id)) return;
+    if (!currentSession || sessionUnavailable(currentSession.id) || legacySummaryEligible.current !== currentSession.id || inFlightSummaries.current.has(currentSession.id)) return;
     const highlights = sessionHighlights(currentSession.assistant_memory, currentSession.summary);
     if (highlights.summary || highlights.points.length) return;
     inFlightSummaries.current.add(currentSession.id);
     setSummaryPending(true);
     try {
       const transcript = currentSegmentsRef.current.map((x) => `الأصل: ${x.source_text}\nالترجمة: ${x.translation}\nالشرح: ${x.explanation}`).join('\n\n');
-      const summary = await assistantRequest({ mode: 'summary', transcript, context: currentSession.context, assistant: assistantChoice });
+      const summary = await assistantRequest({ mode: 'summary', transcript, context: currentSession.context, assistant: assistantChoice }, batches.signal(currentSession.id));
+      if (batches.isDiscarded(currentSession.id)) return;
       await updateSession(currentSession.id, { summary });
+      if (batches.isDiscarded(currentSession.id)) return;
       const updatedAt = new Date().toISOString();
       setSessions((items) => items.map((item) => item.id === currentSession.id ? { ...item, summary, updated_at: updatedAt } : item));
       if (sessionRef.current?.id === currentSession.id) {
@@ -404,6 +435,86 @@ export default function App() {
     await Share.share({ message: body });
   };
 
+  const submitDeletion = async (target: SessionDeletionTarget) => {
+    if (deletionInFlight.current || (target === 'all' && creatingSession.current)) return;
+    deletionInFlight.current = target;
+    setDeleting(target);
+
+    try {
+      const active = sessionRef.current;
+      const { owner, ids, count } = await deleteSavedSessions(target, active ? [...sessions, active] : sessions);
+      const removed = new Set(ids);
+      if (target === 'all') catalogRevision.current++;
+      for (const id of removed) {
+        batches.discard(id);
+        inFlightQuestions.current.delete(id);
+        inFlightSummaries.current.delete(id);
+      }
+      setSessions((items) => items.filter((item) => !removed.has(item.id) && (target !== 'all' || item.owner_id !== owner)));
+
+      const current = sessionRef.current;
+      if (current && removed.has(current.id)) {
+        if (speechScreen.current === 'assistant') {
+          if (activeEngine.current === 'phone') ExpoSpeechRecognitionModule.abort();
+          if (activeEngine.current === 'qwen') qwen.cancel();
+          finishSpeech();
+        }
+        sessionRef.current = null;
+        currentSegmentsRef.current = [];
+        currentMessagesRef.current = [];
+        legacySummaryEligible.current = null;
+        savedFinalRef.current = '';
+        setCurrentSession(null);
+        setSegments([]); setMessages([]);
+        setDraft(''); setQuestion(''); setAnswerDraft(''); setTranslation(''); setExplanation('');
+        setAnswering(false); setSummaryPending(false); setAnalysisError(''); setRecognitionError('');
+        setScreen((previous) => previous === 'assistant' ? 'history' : previous);
+      }
+
+      try { clearDeletedSessions(owner, ids); }
+      catch {
+        Alert.alert('تم الحذف من Supabase', 'تعذّر تنظيف بعض بيانات الجهاز. سيعيد التطبيق المحاولة عند فتحه مجدداً.', [{ text: 'موافق' }]);
+        return;
+      }
+      const message = target === 'all' ? (count ? 'حُذفت جميع المحادثات' : 'لا توجد محادثات محفوظة') : 'حُذفت الجلسة';
+      Alert.alert(message, undefined, [{ text: 'موافق' }]);
+    } catch (error) {
+      Alert.alert('تعذّر تأكيد الحذف', error instanceof Error ? error.message : 'تحقق من الاتصال وحاول مرة أخرى.', [{ text: 'موافق' }]);
+    } finally {
+      deletionInFlight.current = null;
+      setDeleting(null);
+    }
+  };
+
+  const confirmSessionDeletion = (session: KhateerSession) => {
+    Alert.alert('حذف الجلسة؟', 'سيُحذف سجل «' + session.title + '» وكل محتوى المحادثة. لا يمكن التراجع من التطبيق.', [
+      { text: 'إلغاء', style: 'cancel' },
+      { text: 'حذف الجلسة', style: 'destructive', onPress: () => void submitDeletion(session) },
+    ], { cancelable: true });
+  };
+
+  const showSessionOptions = (session: KhateerSession) => {
+    if (deletionInFlight.current || batches.isDiscarded(session.id)) return;
+    Alert.alert('خيارات الجلسة', session.title, [
+      { text: 'إلغاء', style: 'cancel' },
+      { text: 'فتح الجلسة', onPress: () => void openSession(session) },
+      { text: 'حذف الجلسة…', style: 'destructive', onPress: () => confirmSessionDeletion(session) },
+    ], { cancelable: true });
+  };
+
+  const confirmDeleteAll = () => {
+    if (deletionInFlight.current) return;
+    Alert.alert('حذف جميع المحادثات؟', 'سيُحذف سجل المحادثات ومحتوى الجلسات الخاصة بهذا الحساب. لا يمكن التراجع من التطبيق.', [
+      { text: 'إلغاء', style: 'cancel' },
+      { text: 'متابعة', style: 'destructive', onPress: () => {
+        Alert.alert('تأكيد الحذف النهائي', 'هل تريد حذف جميع محادثات هذا الحساب الآن؟', [
+          { text: 'إلغاء', style: 'cancel' },
+          { text: 'حذف جميع المحادثات', style: 'destructive', onPress: () => void submitDeletion('all') },
+        ], { cancelable: true });
+      } },
+    ], { cancelable: true });
+  };
+
   const switchTab = (next: Screen) => {
     if (next === 'live' && sessionRef.current) {
       sessionRef.current = null;
@@ -423,12 +534,13 @@ export default function App() {
       {backendError ? <Pressable onPress={() => setBackendError('')} style={styles.warning}><Text style={styles.warningText}>{backendError}</Text></Pressable> : null}
       {screen === 'home' && <HomeScreen onText={() => switchTab('text')} onAssistant={() => openNewSession(builtIns[1])} onLive={() => switchTab('live')} onAddresses={() => Alert.alert('عناوين مفيدة', 'مركز التجارة: ييوو، تشجيانغ\nسوق الإلكترونيات: قوانغتشو\nالمطار: اختر المدينة التي تزورها.')} onImages={() => undefined} onTab={switchTab} />}
       {screen === 'assistants' && <AssistantList assistants={assistants} onChoose={openNewSession} onAdd={() => switchTab('addAssistant')} onTab={switchTab} />}
-      {screen === 'history' && <HistoryScreen sessions={sessions} onOpen={openSession} onTab={switchTab} />}
+      {screen === 'history' && <HistoryScreen sessions={sessions} deleting={deleting} onOpen={openSession} onOptions={showSessionOptions} onTab={switchTab} />}
       {screen === 'newSession' && <NewSessionScreen assistants={assistants} assistant={assistantChoice} title={sessionTitle} context={sessionContext} source={sourceLanguage} target={targetLanguage} focus={focus} busy={busy} onBack={() => setScreen('assistants')} onAssistant={setAssistantChoice} onTitle={setSessionTitle} onContext={setSessionContext} onSource={setSourceLanguage} onTarget={setTargetLanguage} onFocus={setFocus} onBegin={beginSession} />}
       {screen === 'live' && <LiveScreen source={sourceLanguage} target={targetLanguage} draft={draft} translation={translation} busy={busy} listening={listening} starting={recognitionStarting} error={recognitionError} onBack={() => leaveSpeech('home')} onPick={setLanguagePicker} onSwap={() => { setSourceLanguage(targetLanguage); setTargetLanguage(sourceLanguage); }} onMic={() => void startListening()} onStop={stopListening} />}
       {screen === 'assistant' && <AssistantConversation key={currentSession?.id} session={currentSession} assistant={selectedAssistant} segments={segments} messages={messages} draft={assistantDraft} font={conversationFont} question={question} answering={answering} answeringQuestionId={currentSession ? inFlightQuestions.current.get(currentSession.id) : undefined} answerDraft={answerDraft} summaryPending={summaryPending} analysisError={analysisError} listening={listening} starting={recognitionStarting} error={recognitionError} onBack={() => leaveSpeech('history')} onStop={stopListening} onMic={() => void startListening((currentSession?.source_language as Language | undefined) ?? sourceLanguage)} onQuestion={setQuestion} onAsk={askAssistant} onRetryQuestion={(message) => { if (currentSession) void answerQuestion(currentSession, message); }} onRetryAnalysis={() => { if (currentSession) { setAnalysisError(''); batches.retry(currentSession.id, selectedAssistant); } }} onSummary={() => void summarize()} onShare={() => void shareSession()} />}
       {screen === 'text' && <TextTranslationScreen source={sourceLanguage} target={targetLanguage} text={manualText} result={manualTranslation} busy={busy} listening={listening} starting={recognitionStarting} error={recognitionError} onBack={() => leaveSpeech('home')} onSource={setSourceLanguage} onTarget={setTargetLanguage} onSwap={() => { setSourceLanguage(targetLanguage); setTargetLanguage(sourceLanguage); }} onText={setManualText} onTranslate={() => void translateManual()} onMic={() => void startListening(sourceLanguage)} />}
-      {screen === 'settings' && <SettingsScreen font={conversationFont} onFontChange={(font) => { saveConversationFont(font); setConversationFont(font); }} engine={speechEngine} onEngineChange={(engine) => { localStorage.setItem(speechEngineKey, engine); setSpeechEngine(engine); }} onBack={() => setScreen('home')} onReset={() => Alert.alert('حذف الجلسات', 'لا يوجد خيار حذف تلقائي؛ الجلسات محفوظة في حسابك الخاص.')} />}
+      {screen === 'settings' && <SettingsScreen font={conversationFont} onFontChange={(font) => { saveConversationFont(font); setConversationFont(font); }} engine={speechEngine} onEngineChange={(engine) => { localStorage.setItem(speechEngineKey, engine); setSpeechEngine(engine); }} onBack={() => setScreen('home')} onManageData={() => setScreen('savedData')} />}
+      {screen === 'savedData' && <SavedDataScreen deleting={deleting === 'all'} onBack={() => setScreen('settings')} onDelete={confirmDeleteAll} />}
       {screen === 'addAssistant' && <AddAssistantScreen name={newName} description={newDescription} duties={newDuties} skills={newSkills} onBack={() => setScreen('assistants')} onName={setNewName} onDescription={setNewDescription} onDuties={setNewDuties} onSkills={setNewSkills} onSave={() => void saveCustomAssistant()} />}
       {languagePicker && <LanguagePicker value={languagePicker === 'source' ? sourceLanguage : targetLanguage} onClose={() => setLanguagePicker(null)} onChoose={(value) => { languagePicker === 'source' ? setSourceLanguage(value) : setTargetLanguage(value); setLanguagePicker(null); }} />}
     </SafeAreaView>
@@ -480,9 +592,32 @@ function AssistantList({ assistants, onChoose, onAdd, onTab }: { assistants: Kha
   };
   return <ScreenFrame active="assistants" onTab={onTab} onLive={() => onChoose(business)}><AppHeader title="المساعدين" /><CardGrid>{renderAssistant(business)}{renderAssistant(travel)}<Pressable onPress={onAdd} style={[styles.featureCard, styles.addCard]}><Text style={styles.featureTitle}>إضافة مساعد</Text><View style={styles.plusIcon}><View style={styles.plusCircle}><Text style={styles.plusText}>＋</Text></View></View></Pressable>{renderAssistant(culture)}{custom.map((item) => renderAssistant(item))}</CardGrid></ScreenFrame>;
 }
-function HistoryScreen({ sessions, onOpen, onTab }: { sessions: KhateerSession[]; onOpen: (session: KhateerSession) => void; onTab: (screen: Screen) => void }) {
-  return <ScreenFrame active="history" onTab={onTab} onLive={() => onTab('live')}><AppHeader title="السجل" subtitle="جلسات الترجمة مع مساعد" />{sessions.length ? sessions.map((item) => <Pressable key={item.id} onPress={() => onOpen(item)} style={styles.historyRow}><Text style={styles.historyGlyph}>☷</Text><View style={styles.historyAvatar}><Text>{item.assistant_id === 'travel' ? '👩🏻‍💼' : '👨🏻‍💼'}</Text></View><View style={{ flex: 1 }}><Text style={styles.historyTitle}>{item.title}</Text><Text style={styles.historyDate}>{formatDate(item.updated_at)}</Text></View></Pressable>) : <EmptyMessage text="ستظهر جلساتك المحفوظة هنا بعد بدء محادثة مع مساعد." />}</ScreenFrame>;
+function HistoryScreen({ sessions, deleting, onOpen, onOptions, onTab }: {
+  sessions: KhateerSession[]; deleting: SessionDeletionTarget | null;
+  onOpen: (session: KhateerSession) => void; onOptions: (session: KhateerSession) => void; onTab: (screen: Screen) => void;
+}) {
+  return <ScreenFrame active="history" onTab={onTab} onLive={() => onTab('live')}>
+    <AppHeader title="السجل" subtitle="جلسات الترجمة مع مساعد" />
+    {sessions.length ? sessions.map((item) => {
+      const pending = deleting === 'all' || deleting?.id === item.id;
+      return <View key={item.id} style={styles.historyRow}>
+        <Pressable disabled={deleting !== null} accessibilityRole="button" accessibilityLabel={'خيارات جلسة ' + item.title}
+          onPress={() => onOptions(item)} style={styles.historyOptions}>
+          {pending ? <ActivityIndicator color={C.amber} /> : <Text style={styles.historyGlyph}>⋯</Text>}
+        </Pressable>
+        <Pressable accessibilityRole="button" disabled={pending} onPress={() => onOpen(item)}
+          onLongPress={deleting === null ? () => onOptions(item) : undefined} style={styles.historySession}>
+          <View style={styles.historyAvatar}><Text>{item.assistant_id === 'travel' ? '👩🏻‍💼' : '👨🏻‍💼'}</Text></View>
+          <View style={styles.historyDetails}>
+            <Text style={styles.historyTitle}>{item.title}</Text>
+            <Text style={styles.historyDate}>{formatDate(item.created_at)}</Text>
+          </View>
+        </Pressable>
+      </View>;
+    }) : <EmptyMessage text="ستظهر جلساتك المحفوظة هنا بعد بدء محادثة مع مساعد." />}
+  </ScreenFrame>;
 }
+
 function LiveScreen({ source, target, draft, translation, busy, listening, starting, error, onBack, onPick, onSwap, onMic, onStop }: { source: Language; target: Language; draft: string; translation: string; busy: boolean; listening: boolean; starting: boolean; error: string; onBack: () => void; onPick: (key: 'source' | 'target') => void; onSwap: () => void; onMic: () => void; onStop: () => void }) {
   return <View style={styles.standalone}><AppHeader title="الترجمة المباشرة" onBack={onBack} /><View style={styles.languageRow}><Pressable style={styles.languageButton} onPress={() => onPick('target')} disabled={listening || starting}><Text style={styles.languageLabel}>{languageName(target)}⌄</Text></Pressable><Pressable style={styles.swapButton} onPress={onSwap}><Text style={styles.swapGlyph}>←</Text></Pressable><Pressable style={styles.languageButton} onPress={() => onPick('source')} disabled={listening || starting}><Text style={styles.languageLabel}>{languageName(source)}⌄</Text></Pressable></View><View style={styles.liveCard}><ScrollView><Text style={styles.liveSource}>{draft || (listening ? 'أستمع إليك…' : 'تحدث ليظهر الكلام هنا…')}</Text>{translation ? <Text style={styles.liveTranslation}>{translation}</Text> : busy ? <Text style={styles.helperText}>جارٍ ترجمة العبارة…</Text> : null}</ScrollView></View><Text style={styles.micHint}>{error || 'اضغط للتحدث'}</Text><Pressable onPress={listening ? onStop : onMic} disabled={starting} style={[styles.micLarge, listening && styles.micListening]}><Text style={styles.micLargeGlyph}>{starting ? '…' : listening ? '■' : '♩'}</Text></Pressable></View>;
 }
@@ -598,8 +733,8 @@ function AssistantConversation({
     pendingJump.current = source.segment_id;
     finishJump();
   };
-  const sourcesView = (sources: AssistantSource[]) => {
-    const available = [...new Map(sources.filter((source) => byId.has(source.segment_id))
+  const sourcesView = (sources: Array<AssistantSource | undefined>) => {
+    const available = [...new Map(sources.filter((source): source is AssistantSource => !!source && byId.has(source.segment_id))
       .map((source) => [source.segment_id, source])).values()];
     if (!available.length) return null;
     const multiple = available.length > 1;
@@ -802,9 +937,9 @@ function NewSessionScreen({ assistants, assistant, title, context, source, targe
 function AddAssistantScreen({ name, description, duties, skills, onBack, onName, onDescription, onDuties, onSkills, onSave }: { name: string; description: string; duties: string; skills: string; onBack: () => void; onName: (s: string) => void; onDescription: (s: string) => void; onDuties: (s: string) => void; onSkills: (s: string) => void; onSave: () => void }) {
   return <KeyboardAvoidingView style={styles.standalone} behavior={Platform.OS === 'ios' ? 'padding' : undefined}><AppHeader title="إضافة مساعد" onBack={onBack} /><ScrollView contentContainerStyle={styles.formContent} keyboardShouldPersistTaps="handled"><Field label="اسم المساعد *" value={name} onChange={onName} placeholder="مثال: مساعد المعارض" /><Field label="وصفه الوظيفي" value={description} onChange={onDescription} placeholder="ما خبرة هذا المساعد؟" /><Field label="ماذا يفعل؟" value={duties} onChange={onDuties} multiline placeholder="اكتب تعليماته ومهامه" /><Field label="المهارات (افصل بينها بفاصلة)" value={skills} onChange={onSkills} placeholder="التفاوض، الأسعار، الشحن" /><Pressable onPress={onSave} style={styles.primaryButton}><Text style={styles.primaryText}>حفظ المساعد</Text></Pressable></ScrollView></KeyboardAvoidingView>;
 }
-function SettingsScreen({ engine, onEngineChange, font, onFontChange, onBack, onReset }: {
+function SettingsScreen({ engine, onEngineChange, font, onFontChange, onBack, onManageData }: {
   font: ConversationFont; onFontChange: (font: ConversationFont) => void;
-  engine: SpeechEngine; onEngineChange: (engine: SpeechEngine) => void; onBack: () => void; onReset: () => void;
+  engine: SpeechEngine; onEngineChange: (engine: SpeechEngine) => void; onBack: () => void; onManageData: () => void;
 }) {
   const options = [
     { value: 'phone', label: 'محرك الهاتف (الافتراضي)' },
@@ -833,11 +968,22 @@ function SettingsScreen({ engine, onEngineChange, font, onFontChange, onBack, on
         </View>
         <Text style={styles.settingsText}>حفظ الجلسات والمساعدين: Supabase</Text>
         <Text style={styles.settingsText}>الصور: ستتوفر لاحقاً</Text>
-        <Pressable style={styles.actionChip} onPress={onReset}><Text style={styles.actionChipText}>إدارة البيانات المحفوظة</Text></Pressable>
+        <Pressable style={styles.actionChip} accessibilityRole="button" onPress={onManageData}><Text style={styles.actionChipText}>إدارة البيانات المحفوظة</Text></Pressable>
       </View>
     </ScrollView>
   </View>;
 }
+function SavedDataScreen({ deleting, onBack, onDelete }: { deleting: boolean; onBack: () => void; onDelete: () => void }) {
+  return <View style={styles.standalone}>
+    <AppHeader title="إدارة البيانات المحفوظة" onBack={onBack} />
+    <Text style={styles.savedDataText}>يمكنك حذف سجل محادثات حسابك ومحتوى الجلسات. سيبقى حسابك والمساعدون المخصصون والإعدادات.</Text>
+    <Pressable accessibilityRole="button" accessibilityState={{ disabled: deleting, busy: deleting }} disabled={deleting}
+      style={styles.deleteAllButton} onPress={onDelete}>
+      <Text style={styles.deleteAllText}>{deleting ? 'جارٍ التحقق من الحذف…' : 'حذف جميع المحادثات'}</Text>
+    </Pressable>
+  </View>;
+}
+
 function LanguagePicker({ value, onClose, onChoose }: { value: Language; onClose: () => void; onChoose: (v: Language) => void }) { return <View style={styles.modalBackdrop}><View style={styles.modalCard}><Text style={styles.sectionLabel}>اختر اللغة</Text>{(['ar-SA', 'zh-CN'] as Language[]).map((item) => <Pressable key={item} onPress={() => onChoose(item)} style={[styles.modalOption, value === item && styles.selectedChoice]}><Text style={styles.choiceText}>{languageName(item)}</Text></Pressable>)}<Pressable onPress={onClose} style={styles.modalOption}><Text style={styles.choiceText}>إلغاء</Text></Pressable></View></View>; }
 function Field({ label, value, onChange, placeholder, multiline = false }: { label: string; value: string; onChange: (s: string) => void; placeholder: string; multiline?: boolean }) { return <View style={styles.fieldWrap}><Text style={styles.fieldLabel}>{label}</Text><TextInput value={value} onChangeText={onChange} placeholder={placeholder} placeholderTextColor={C.muted} multiline={multiline} style={[styles.fieldInput, multiline && styles.multilineInput]} textAlign="right" textAlignVertical={multiline ? 'top' : 'center'} /></View>; }
 function LanguageToggle({ value, onChange }: { value: Language; onChange: (l: Language) => void }) { return <View style={styles.languageToggle}>{(['zh-CN', 'ar-SA'] as Language[]).map((item) => <Pressable key={item} onPress={() => onChange(item)} style={[styles.languageToggleItem, value === item && styles.languageToggleActive]}><Text style={styles.languageLabel}>{languageName(item)}</Text></Pressable>)}</View>; }
@@ -852,6 +998,12 @@ const styles = StyleSheet.create({
   homeGrid: { marginTop: 2 }, cardGrid: { gap: 12, marginTop: 9 }, cardRow: { flexDirection: 'row', gap: 12 }, cardCell: { flex: 1, minWidth: 0 }, featureCard: { flex: 1, minHeight: 240, borderRadius: 29, backgroundColor: C.card, padding: 16, overflow: 'hidden' }, featureTitle: { textAlign: 'right', color: C.pale, fontFamily: 'Cairo_700Bold', fontSize: 16, lineHeight: 25 }, featureDesc: { textAlign: 'right', color: C.muted, fontFamily: 'Cairo_400Regular', fontSize: 14, lineHeight: 21, marginTop: 5, minHeight: 43 }, featureIcon: { flex: 1, alignItems: 'center', justifyContent: 'center', marginTop: 5 }, tileIllustration: { width: 100, height: 98 }, cardDisabled: { opacity: 0.56 }, helperText: { textAlign: 'center', color: C.muted, fontFamily: 'Cairo_400Regular', fontSize: 12, marginTop: 8 }, emojiAvatar: { flex: 1, alignItems: 'center', justifyContent: 'center', marginTop: 8 }, assistantIllustration: { width: 100, height: 110 }, avatarText: { fontSize: 52 }, addCard: { alignItems: 'stretch' }, plusIcon: { flex: 1, alignItems: 'center', justifyContent: 'center' }, plusCircle: { height: 72, width: 72, borderRadius: 36, borderWidth: 3, borderColor: C.disabled, alignItems: 'center', justifyContent: 'center' }, plusText: { color: C.disabled, fontSize: 48, lineHeight: 52, fontWeight: '200' },
   navWrap: { height: 84, paddingHorizontal: 14, paddingBottom: 6, flexDirection: 'row', alignItems: 'center', gap: 10 }, nav: { flex: 1, height: 62, borderRadius: 32, backgroundColor: C.card, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 4 }, navItem: { flex: 1, height: 52, alignItems: 'center', justifyContent: 'center', borderRadius: 26, gap: 0 }, navActive: { backgroundColor: '#7d7d7d' }, navImage: { width: 27, height: 28 }, navLabel: { color: '#c28f41', fontSize: 10, lineHeight: 15, fontFamily: 'Cairo_600SemiBold' }, navActiveText: { color: C.amber }, navLive: { height: 60, width: 60, borderRadius: 30, backgroundColor: C.orange, alignItems: 'center', justifyContent: 'center' }, liveChatIcon: { width: 44, height: 43, alignItems: 'center', justifyContent: 'center' }, liveChatBubble: { width: 39, height: 32, borderWidth: 2, borderColor: '#fff', borderRadius: 19, alignItems: 'center', justifyContent: 'center' }, liveChatDots: { flexDirection: 'row', alignItems: 'center', gap: 4 }, liveChatDot: { width: 4, height: 4, borderRadius: 2, backgroundColor: '#fff' }, liveChatTail: { position: 'absolute', width: 10, height: 10, left: 4, bottom: 1, borderLeftWidth: 2, borderBottomWidth: 2, borderColor: '#fff', backgroundColor: C.orange, transform: [{ rotate: '-45deg' }] },
   historyRow: { minHeight: 68, backgroundColor: C.cardAlt, borderRadius: 35, marginTop: 15, paddingHorizontal: 17, flexDirection: 'row', alignItems: 'center', gap: 15 }, historyGlyph: { fontSize: 24, color: C.muted }, historyAvatar: { width: 34, height: 42, alignItems: 'center', justifyContent: 'center' }, historyTitle: { color: C.pale, textAlign: 'right', fontFamily: 'Cairo_700Bold', fontSize: 15 }, historyDate: { color: C.muted, textAlign: 'right', fontFamily: 'Cairo_400Regular', fontSize: 13 }, empty: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 22 }, emptyText: { color: C.muted, textAlign: 'center', fontFamily: 'Cairo_400Regular', fontSize: 16, lineHeight: 25 },
+  historyOptions: { width: 42, height: 48, alignItems: 'center', justifyContent: 'center' },
+  historySession: { flex: 1, minHeight: 68, flexDirection: 'row', gap: 12, alignItems: 'center' },
+  historyDetails: { flex: 1, minWidth: 0 },
+  savedDataText: { color: C.pale, fontFamily: 'Cairo_400Regular', fontSize: 15, textAlign: 'right', lineHeight: 26, marginTop: 8 },
+  deleteAllButton: { minHeight: 48, marginTop: 18, borderRadius: 14, paddingHorizontal: 14, alignItems: 'center', justifyContent: 'center', backgroundColor: C.cardAlt },
+  deleteAllText: { color: '#FF9B89', fontFamily: 'Cairo_700Bold', fontSize: 15, textAlign: 'center' },
   languageRow: { height: 52, flexDirection: 'row', alignItems: 'center', gap: 9, marginTop: 1, marginBottom: 10 }, languageButton: { flex: 1, height: 39, borderRadius: 13, backgroundColor: C.cardAlt, alignItems: 'center', justifyContent: 'center' }, languageLabel: { color: C.pale, fontFamily: 'Cairo_600SemiBold', fontSize: 15 }, swapButton: { width: 34, alignItems: 'center', justifyContent: 'center' }, swapGlyph: { color: C.pale, fontSize: 25 }, liveCard: { flex: 1, minHeight: 220, borderRadius: 28, backgroundColor: C.card, padding: 22 }, liveSource: { color: C.pale, fontFamily: 'Cairo_400Regular', fontSize: 22, lineHeight: 34, textAlign: 'right', marginTop: 7 }, liveTranslation: { color: C.amber, fontFamily: 'Cairo_600SemiBold', fontSize: 21, lineHeight: 34, textAlign: 'right', marginTop: 18 }, micHint: { color: C.muted, textAlign: 'center', fontFamily: 'Cairo_400Regular', fontSize: 12, minHeight: 22, marginTop: 7 }, micLarge: { width: 56, height: 56, borderRadius: 28, backgroundColor: C.amber, alignItems: 'center', justifyContent: 'center', alignSelf: 'center', marginBottom: 9 }, micListening: { backgroundColor: '#e97868' }, micLargeGlyph: { color: C.ink, fontSize: 24 },
   assistantSurface: { backgroundColor: '#303030', paddingHorizontal: 16 },
   assistantHeader: { minHeight: 54, flexDirection: 'row', gap: 10, alignItems: 'center', marginBottom: 6 },
