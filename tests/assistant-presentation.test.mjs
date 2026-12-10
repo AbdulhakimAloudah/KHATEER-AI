@@ -190,5 +190,8 @@ test('conversation preferences round-trip locally and keep both panes usable', (
   assert.equal(prefs.transcriptHeight(180, 0.2), 104);
   assert.equal(prefs.transcriptHeight(180, 0.8), 124);
   const shortSplit = prefs.transcriptHeight(90, 0.2);
-  assert.ok(shortSplit > 0 && shortSplit < 90);
+  assert.ok(shortSplit >= 60 && shortSplit < 90);
+  assert.equal(prefs.transcriptHeight(105, 0.2), 80);
+  assert.equal(prefs.transcriptHeight(60, 0.2), 60);
+  assert.equal(prefs.transcriptHeight(40, 0.2), 40);
 });

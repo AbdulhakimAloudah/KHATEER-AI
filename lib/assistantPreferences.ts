@@ -36,11 +36,14 @@ export function saveConversationSplit(ratio: number) {
 
 export function splitBounds(height: number) {
   const total = Math.max(0, height);
-  const upperMinimum = Math.min(104, total * 0.58);
-  const lowerMinimum = Math.min(56, total * 0.42);
+  const recordingDock = 60;
+  const compactUpper = Math.min(80, Math.max(recordingDock, total - 24));
+  const upperMinimum = Math.min(total, Math.max(compactUpper, Math.min(104, total * 0.58)));
+  const lowerMinimum = Math.min(56, total * 0.42, total - upperMinimum);
+  const minimum = Math.max(total * 0.2, upperMinimum);
   return {
-    min: Math.max(total * 0.2, upperMinimum),
-    max: Math.min(total * 0.8, total - lowerMinimum),
+    min: minimum,
+    max: Math.max(minimum, Math.min(total * 0.8, total - lowerMinimum)),
   };
 }
 
