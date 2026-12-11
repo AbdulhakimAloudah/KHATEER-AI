@@ -8,6 +8,10 @@ export type ConversationFont = typeof fontOptions[number]['id'];
 
 const fontKey = 'khateer.conversation.font';
 const splitKey = 'khateer.conversation.split';
+const pinyinKey = 'khateer.conversation.pinyin';
+
+export const readPinyin = () => localStorage.getItem(pinyinKey) === 'true';
+export const savePinyin = (visible: boolean) => localStorage.setItem(pinyinKey, String(visible));
 
 export function readConversationFont(): ConversationFont {
   const stored = localStorage.getItem(fontKey);
@@ -47,7 +51,11 @@ export function splitBounds(height: number) {
   };
 }
 
-export function transcriptHeight(height: number, ratio: number) {
+export function transcriptHeight(height: number, ratio: number, centeredMic = false) {
+  if (centeredMic) {
+    const minimum = Math.min(100, height * 0.42);
+    return Math.max(minimum, Math.min(height - minimum, height * clampRatio(ratio)));
+  }
   const { min, max } = splitBounds(height);
   return Math.min(max, Math.max(min, height * clampRatio(ratio)));
 }

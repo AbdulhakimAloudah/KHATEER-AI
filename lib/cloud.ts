@@ -127,7 +127,7 @@ function splitInterpretation(value: string): InterpretationResult {
   return { translation: value.slice(0, match.index).trim(), explanation: value.slice(match.index + match[0].length).trim() };
 }
 
-export async function streamInterpretation(input: Interpretation, onUpdate: (translation: string, explanation: string) => void, signal?: AbortSignal): Promise<InterpretationResult> {
+export async function streamInterpretation(input: Interpretation, onUpdate: (translation: string, explanation: string, complete?: boolean) => void, signal?: AbortSignal): Promise<InterpretationResult> {
   const url = process.env.EXPO_PUBLIC_SUPABASE_URL;
   const key = process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
   if (!url || !key) throw new Error('إعداد اتصال Supabase غير مكتمل.');
@@ -182,6 +182,13 @@ export async function streamInterpretation(input: Interpretation, onUpdate: (tra
     }
   };
 
+  if (response.headers.get('content-type')?.includes('application/json')) {
+    const parsed = await response.json() as { translation?: string; explanation?: string; error?: string };
+    if (parsed.error) throw new Error(parsed.error);
+    const result = { translation: parsed.translation ?? '', explanation: parsed.explanation ?? '' };
+    onUpdate(result.translation, result.explanation, true);
+    return result;
+  }
   if (response.body?.getReader) {
     const reader = response.body.getReader();
     while (true) {
@@ -197,7 +204,7 @@ export async function streamInterpretation(input: Interpretation, onUpdate: (tra
       const parsed = JSON.parse(raw) as { translation?: string; explanation?: string; error?: string };
       if (parsed.error) throw new Error(parsed.error);
       const result = { translation: parsed.translation ?? '', explanation: parsed.explanation ?? '' };
-      onUpdate(result.translation, result.explanation);
+      onUpdate(result.translation, result.explanation, true);
       return result;
     }
     consume(`${raw}\n\n`);

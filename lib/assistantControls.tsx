@@ -6,9 +6,9 @@ import { readConversationSplit, saveConversationSplit, transcriptHeight } from '
 
 const amber = '#FFBE60';
 const ink = '#302B25';
-const handleHeight = 40;
+const handleHeight = 72;
 
-type Icon = 'down' | 'up' | 'link' | 'mic' | 'stop' | 'expand';
+type Icon = 'down' | 'up' | 'link' | 'mic' | 'send' | 'expand';
 
 export function ConversationIcon({ name, color = amber }: { name: Icon; color?: string }) {
   if (name === 'link') {
@@ -24,7 +24,7 @@ export function ConversationIcon({ name, color = amber }: { name: Icon; color?: 
       <View style={[styles.micStem, { backgroundColor: color }]} />
     </View>;
   }
-  if (name === 'stop') return <View style={[styles.stop, { backgroundColor: color }]} />;
+  if (name === 'send') return <View style={[styles.sendArrow, { borderBottomColor: color }]} />;
   if (name === 'expand') return <View style={[styles.reset, { borderColor: color }]} />;
   return <View style={styles.chevronBox}>
     <View style={[styles.chevron, { borderColor: color, transform: [{ rotate: name === 'down' ? '45deg' : '-135deg' }] }]} />
@@ -67,14 +67,14 @@ export function RecordingButton({ listening, starting, onMic, onStop }: {
     <Pressable accessibilityRole="button" accessibilityLabel={listening ? 'إيقاف الاستماع' : 'بدء الاستماع'}
       accessibilityState={{ busy: starting, disabled: starting }} disabled={starting}
       onPress={listening ? onStop : onMic} style={[styles.mic, listening && styles.micActive, starting && styles.micStarting]}>
-      <ConversationIcon name={listening ? 'stop' : 'mic'} color={ink} />
+      <ConversationIcon name="mic" color={ink} />
     </Pressable>
     {listening && <View pointerEvents="none" style={styles.recordingDot} />}
   </View>;
 }
 
-export function ConversationSplit({ transcript, assistant, style }: {
-  transcript: ReactNode; assistant: ReactNode; style?: StyleProp<ViewStyle>;
+export function ConversationSplit({ transcript, assistant, microphone, style }: {
+  transcript: ReactNode; assistant: ReactNode; microphone: ReactNode; style?: StyleProp<ViewStyle>;
 }) {
   const [height, setHeight] = useState(0);
   const [savedRatio, setSavedRatio] = useState(readConversationSplit);
@@ -83,7 +83,7 @@ export function ConversationSplit({ transcript, assistant, style }: {
 
   const available = Math.max(0, height - handleHeight);
   const ratio = dragRatio ?? (expanded === 'transcript' ? 0.8 : expanded === 'assistant' ? 0.2 : savedRatio);
-  const top = transcriptHeight(available, ratio);
+  const top = transcriptHeight(available, ratio, true);
   const layout = useRef({ available, top });
   layout.current = { available, top };
   const start = useRef(0);
@@ -96,7 +96,7 @@ export function ConversationSplit({ transcript, assistant, style }: {
   }
 
   const grip = useMemo(() => PanResponder.create({
-    onStartShouldSetPanResponder: () => true,
+    onMoveShouldSetPanResponder: (_event, gesture) => Math.abs(gesture.dy) > 5 && Math.abs(gesture.dy) > Math.abs(gesture.dx),
     onPanResponderGrant: () => { start.current = layout.current.top; },
     onPanResponderMove: (_event, gesture) => {
       if (layout.current.available && Math.abs(gesture.dy) > 2) {
@@ -112,14 +112,27 @@ export function ConversationSplit({ transcript, assistant, style }: {
     onPanResponderTerminationRequest: () => true,
   }), []);
 
+  const arrows = (accessible: boolean) => <View {...grip.panHandlers} style={styles.wing}>
+    <View pointerEvents="none" style={styles.separatorLine} />
+    <Pressable accessible={accessible} accessibilityRole="button" accessibilityLabel={expanded === 'assistant' ? 'استعادة توزيع المساحات' : 'توسيع مساحة المساعد'}
+      onPress={() => setExpanded(expanded === 'assistant' ? null : 'assistant')} style={styles.expand}>
+      <ConversationIcon name={expanded === 'assistant' ? 'expand' : 'up'} />
+    </Pressable>
+    <Pressable accessible={accessible} accessibilityRole="button" accessibilityLabel={expanded === 'transcript' ? 'استعادة توزيع المساحات' : 'توسيع مساحة الترجمة'}
+      onPress={() => setExpanded(expanded === 'transcript' ? null : 'transcript')} style={styles.expand}>
+      <ConversationIcon name={expanded === 'transcript' ? 'expand' : 'down'} />
+    </Pressable>
+  </View>;
   return <View style={[styles.split, style]} onLayout={({ nativeEvent }) => setHeight(nativeEvent.layout.height)}>
     <View style={height > 0 ? [styles.upper, { height: top }] : styles.lower}>{transcript}</View>
     <View style={styles.separator}>
-      <View pointerEvents="none" style={styles.separatorLine} />
-      <Pressable accessibilityRole="button" accessibilityLabel={expanded === 'assistant' ? 'استعادة توزيع المساحات' : 'توسيع مساحة المساعد'}
-        onPress={() => setExpanded(expanded === 'assistant' ? null : 'assistant')} style={styles.expand}>
-        <ConversationIcon name={expanded === 'assistant' ? 'expand' : 'up'} />
-      </Pressable>
+      <View pointerEvents="none" style={styles.separatorUpper} />
+      {arrows(true)}
+      <View style={styles.micInset}>
+        <View pointerEvents="none" style={styles.notch} />
+        {microphone}
+      </View>
+      {arrows(false)}
       <View {...grip.panHandlers} accessible accessibilityRole="adjustable" accessibilityLabel="توزيع مساحة الترجمة والمساعد"
         accessibilityValue={{ min: 20, max: 80, now: Math.round(Math.max(0.2, Math.min(0.8, ratio)) * 100) }}
         accessibilityActions={[{ name: 'increment' }, { name: 'decrement' }]}
@@ -129,10 +142,6 @@ export function ConversationSplit({ transcript, assistant, style }: {
         }} style={styles.grip}>
         <View pointerEvents="none" style={styles.gripMark} />
       </View>
-      <Pressable accessibilityRole="button" accessibilityLabel={expanded === 'transcript' ? 'استعادة توزيع المساحات' : 'توسيع مساحة الترجمة'}
-        onPress={() => setExpanded(expanded === 'transcript' ? null : 'transcript')} style={styles.expand}>
-        <ConversationIcon name={expanded === 'transcript' ? 'expand' : 'down'} />
-      </Pressable>
     </View>
     <View style={styles.lower}>{assistant}</View>
   </View>;
@@ -147,7 +156,7 @@ const styles = StyleSheet.create({
   micHead: { width: 10, height: 17, borderWidth: 2, borderRadius: 5 },
   micBracket: { position: 'absolute', top: 8, width: 18, height: 14, borderWidth: 2, borderTopWidth: 0, borderBottomLeftRadius: 9, borderBottomRightRadius: 9 },
   micStem: { width: 2, height: 5, position: 'absolute', bottom: 0 },
-  stop: { height: 15, width: 15, borderRadius: 3 },
+  sendArrow: { borderLeftWidth: 8, borderRightWidth: 8, borderBottomWidth: 16, borderLeftColor: 'transparent', borderRightColor: 'transparent', transform: [{ rotate: '35deg' }] },
   reset: { height: 11, width: 13, borderWidth: 1.5, borderRadius: 2 },
   latest: { position: 'absolute', right: 7, bottom: 4, width: 32, height: 32, borderRadius: 16, alignItems: 'center', justifyContent: 'center', backgroundColor: '#424242' },
   micDock: { height: 60, flexShrink: 0, alignItems: 'center', justifyContent: 'center' },
@@ -156,11 +165,16 @@ const styles = StyleSheet.create({
   micStarting: { opacity: 0.65 },
   recordingDot: { position: 'absolute', top: 4, alignSelf: 'center', marginLeft: 49, width: 9, height: 9, borderRadius: 5, borderWidth: 1, borderColor: '#303030', backgroundColor: '#FF9A85' },
   split: { flex: 1, minHeight: 0 },
-  upper: { flexShrink: 0, minHeight: 0, overflow: 'hidden' },
-  lower: { flex: 1, minHeight: 0, overflow: 'hidden' },
-  separator: { height: handleHeight, flexShrink: 0, flexDirection: 'row', justifyContent: 'center', alignItems: 'center', gap: 5 },
-  separatorLine: { position: 'absolute', left: 0, right: 0, height: StyleSheet.hairlineWidth, backgroundColor: '#525252' },
-  expand: { width: 37, height: 36, alignItems: 'center', justifyContent: 'center', backgroundColor: '#303030' },
-  grip: { width: 72, height: handleHeight, alignItems: 'center', justifyContent: 'center', backgroundColor: '#303030' },
-  gripMark: { width: 37, height: 4, borderRadius: 2, backgroundColor: '#9B9485' },
+  upper: { flexShrink: 0, minHeight: 0, overflow: 'hidden', backgroundColor: '#303030' },
+  lower: { flex: 1, minHeight: 0, overflow: 'hidden', backgroundColor: '#353535' },
+  separator: { height: handleHeight, flexShrink: 0, flexDirection: 'row', alignItems: 'center', backgroundColor: '#353535' },
+  separatorUpper: { position: 'absolute', left: 0, right: 0, top: 0, height: 35, backgroundColor: '#303030' },
+  wing: { flex: 1, height: handleHeight, alignItems: 'center', justifyContent: 'center' },
+  separatorLine: { position: 'absolute', left: 0, right: 0, top: 34, height: 2, backgroundColor: '#66615E' },
+  micInset: { width: 80, height: handleHeight, alignItems: 'center' },
+  notch: { position: 'absolute', width: 80, height: 35, top: 34, borderWidth: 2, borderTopWidth: 0,
+    borderBottomLeftRadius: 38, borderBottomRightRadius: 38, borderColor: '#66615E', backgroundColor: '#303030' },
+  expand: { width: 44, height: 33, alignItems: 'center', justifyContent: 'center' },
+  grip: { position: 'absolute', right: 0, top: 15, bottom: 15, width: 28, alignItems: 'center', justifyContent: 'center' },
+  gripMark: { width: 13, height: 3, borderRadius: 2, backgroundColor: '#9B9485' },
 });

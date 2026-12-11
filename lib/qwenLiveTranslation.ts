@@ -5,6 +5,9 @@ export type LiveUtterance = {
   text: string;
   translation: string;
   speaker?: number;
+  start?: number;
+  end?: number;
+  streamed?: boolean;
 };
 
 type Turn = LiveUtterance & { sourceFinal?: boolean; translationFinal?: boolean };
@@ -49,7 +52,8 @@ export function createLiveTranslation(onUpdate: (turn: LiveUtterance, final: boo
     const isTranslation = event.type === 'response.text.delta' || event.type === 'response.text.done';
     const isSource = event.type === 'conversation.item.input_audio_transcription.delta' ||
       event.type === 'conversation.item.input_audio_transcription.completed';
-    if (!event.item_id || (!isTranslation && !isSource && event.type !== 'input_audio_buffer.speech_started')) return;
+    if (!event.item_id || (!isTranslation && !isSource && event.type !== 'input_audio_buffer.speech_started'
+      && event.type !== 'input_audio_buffer.speech_stopped')) return;
     const sourceId = isTranslation ? links.get(event.item_id) : event.item_id;
     if (!sourceId) {
       const waiting = early.get(event.item_id) ?? [];
@@ -62,7 +66,11 @@ export function createLiveTranslation(onUpdate: (turn: LiveUtterance, final: boo
     turns.set(sourceId, turn);
     switch (event.type) {
       case 'input_audio_buffer.speech_started':
+        turn.start = Date.now();
         if (Number.isInteger(event.speaker_id)) turn.speaker = identifySpeaker(event.speaker_id!);
+        break;
+      case 'input_audio_buffer.speech_stopped':
+        turn.end = Date.now();
         break;
       case 'conversation.item.input_audio_transcription.delta':
         if (!turn.sourceFinal) turn.text += event.delta ?? '';
@@ -72,7 +80,10 @@ export function createLiveTranslation(onUpdate: (turn: LiveUtterance, final: boo
         turn.sourceFinal = true;
         break;
       case 'response.text.delta':
-        if (!turn.translationFinal) turn.translation += event.delta ?? '';
+        if (!turn.translationFinal && event.delta) {
+          turn.streamed = true;
+          turn.translation += event.delta;
+        }
         break;
       case 'response.text.done':
         turn.translation = event.text ?? turn.translation;

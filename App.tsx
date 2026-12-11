@@ -4,7 +4,7 @@ import { Cairo_400Regular, Cairo_600SemiBold, Cairo_700Bold, useFonts } from '@e
 import { ExpoSpeechRecognitionModule, useSpeechRecognitionEvent } from 'expo-speech-recognition';
 import { Children, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator, Alert, Animated, Image, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView,
+  ActivityIndicator, Alert, Animated, AppState, Image, Keyboard, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, Switch,
   SafeAreaView, Share, StatusBar as NativeStatusBar, StyleSheet, Text, TextInput, View,
 } from 'react-native';
 import { askSavedQuestion, assistantRequest, ensureSupabaseSession, streamInterpretation } from './lib/cloud';
@@ -16,14 +16,19 @@ import { useQwenSpeech } from './lib/qwenSpeech';
 import { liveTranslationModel, speakerNumber, withSpeaker, type LiveUtterance } from './lib/qwenLiveTranslation';
 import type { AssistantSource } from './lib/assistantTypes';
 import { pointKind, sessionHighlights } from './lib/assistantPresentation';
-import { answerRowKey, isRepeatedFinal, reviseUtterance, sameTranscriptStructure, visibleUtterances, type UtteranceDraft } from './lib/assistantRendering';
+import { answerRowKey, isRepeatedFinal, reviseUtterance, sameTranscriptStructure, type UtteranceDraft } from './lib/assistantRendering';
 import { useFollowLatest } from './lib/useFollowLatest';
 import { clearDeletedSessions, pendingQuestions, storePendingQuestions } from './lib/sessionPending';
 import { ConversationIcon, ConversationSplit, LatestButton, RecordingButton } from './lib/assistantControls';
-import { conversationFontOffset, fontOptions, readConversationFont, saveConversationFont, type ConversationFont } from './lib/assistantPreferences';
+import { conversationFontOffset, fontOptions, readConversationFont, readPinyin, saveConversationFont, savePinyin, type ConversationFont } from './lib/assistantPreferences';
+import { paragraphStarts, type SpeechTiming } from './lib/transcriptParagraphs';
+import { chinesePronunciation, hasHanzi, revealSteps } from './lib/transcriptText';
+import { dictationLimitMs, transcribeQuestion, type DictationLanguage } from './lib/questionTranscription';
 
 type Screen = 'home' | 'assistants' | 'history' | 'live' | 'assistant' | 'text' | 'newSession' | 'settings' | 'savedData' | 'addAssistant';
 type Language = 'ar-SA' | 'zh-CN';
+type DictationState = 'idle' | 'starting' | 'recording' | 'transcribing' | 'failed';
+type DictationCapture = { engine: SpeechEngine | null; waiting?: Promise<boolean>; timer?: ReturnType<typeof setTimeout> };
 const speechEngines = [
   { value: 'phone', label: 'محرك الهاتف (الافتراضي)' },
   { value: 'qwen', label: 'Alibaba Cloud (Qwen)' },
@@ -70,12 +75,13 @@ export default function App() {
   const [targetLanguage, setTargetLanguage] = useState<Language>('ar-SA');
   const [listening, setListening] = useState(false);
   const [recognitionStarting, setRecognitionStarting] = useState(false);
-  const [draft, setDraft] = useState('');
+  const [showPinyin, setShowPinyin] = useState(readPinyin);
+  const [revealId, setRevealId] = useState<string>();
+  const speechTimes = useRef(new Map<string, SpeechTiming>());
+  const currentSpeechTime = useRef<SpeechTiming | null>(null);
   const [liveDrafts, setLiveDrafts] = useState<LiveUtterance[]>([]);
   const [assistantDraft, setAssistantDraft] = useState<UtteranceDraft | null>(null);
   const assistantDraftRef = useRef<UtteranceDraft | null>(null);
-  const [translation, setTranslation] = useState('');
-  const [explanation, setExplanation] = useState('');
   const [recognitionError, setRecognitionError] = useState('');
   const [busy, setBusy] = useState(false);
   const [answering, setAnswering] = useState(false);
@@ -84,6 +90,15 @@ export default function App() {
   const [analysisError, setAnalysisError] = useState('');
   const [backendError, setBackendError] = useState('');
   const [question, setQuestion] = useState('');
+  const [dictationState, setDictationState] = useState<DictationState>('idle');
+  const [dictationLanguage, setDictationLanguage] = useState<DictationLanguage>('ar');
+  const languageForDictation = useRef<DictationLanguage>('ar');
+  const [dictationError, setDictationError] = useState('');
+  const dictation = useRef<DictationCapture | null>(null);
+  const phoneStopped = useRef<(() => void) | null>(null);
+  const resumeToken = useRef<DictationCapture | null>(null);
+  const dictateRequest = useRef<AbortController | null>(null);
+  const retryDictation = useRef<{ frames: string[]; language: DictationLanguage } | null>(null);
   const [manualText, setManualText] = useState('');
   const [manualTranslation, setManualTranslation] = useState('');
   const liveManualResult = useRef<{ text: string; target: Language; translation: string } | null>(null);
@@ -155,22 +170,22 @@ export default function App() {
     if (!text) return;
     const localSession = sessionRef.current;
     if (localSession && batches.isDiscarded(localSession.id)) return;
-    const isAssistant = speechScreen.current === 'assistant';
-    const pending = isAssistant ? assistantDraftRef.current : null;
+    const pending = assistantDraftRef.current;
     if (live ? currentSegmentsRef.current.some(({ id }) => id === live.id) : isRepeatedFinal(savedFinalRef.current, text, pending)) return;
     savedFinalRef.current = text;
-    if (isAssistant) {
-      assistantDraftRef.current = null;
-    } else setDraft('');
+    assistantDraftRef.current = null;
     const nextSegments = [...currentSegmentsRef.current];
     const segment: KhateerSegment = {
       id: live?.id ?? pending?.id ?? uid(), source_text: text, translation: live?.translation.trim() ?? '',
       explanation: '', created_at: new Date().toISOString(),
     };
+    const timing = live?.start ? { start: live.start, end: live.end } : currentSpeechTime.current;
+    if (timing) speechTimes.current.set(segment.id, { ...timing, end: timing.end ?? Date.now() });
+    currentSpeechTime.current = null;
     nextSegments.push(segment);
     currentSegmentsRef.current = nextSegments;
     setSegments(nextSegments);
-    if (isAssistant) setAssistantDraft(null);
+    setAssistantDraft(null);
     const profile = getAssistant(localSession?.assistant_id ?? assistantChoice.id, assistants);
     if (localSession) {
       try { batches.capture(localSession.id, segment, profile); }
@@ -179,10 +194,8 @@ export default function App() {
     if (live) {
       if (localSession) {
         setSessions((items) => items.map((item) => item.id === localSession.id ? { ...item, updated_at: segment.created_at } : item));
-      } else {
-        setTranslation(nextSegments.map((item) => item.translation).filter(Boolean).join('\n'));
-        setDraft(text);
       }
+      if (live.translation && !live.streamed) setRevealId(live.id);
       return;
     }
     const previousContext = nextSegments.slice(-7, -1).map((item) => `原文: ${item.source_text}\nالعربية: ${item.translation}`).join('\n');
@@ -190,16 +203,13 @@ export default function App() {
     const to = (localSession?.target_language as Language | undefined) ?? (from === 'zh-CN' ? 'ar-SA' : 'zh-CN');
     queuedTranslations.current += 1;
     setBusy(true);
-    const updateTranslation = (tr: string, ex: string) => {
+    const updateTranslation = (tr: string, ex: string, complete?: boolean) => {
       if (localSession ? batches.isDiscarded(localSession.id) || sessionRef.current?.id !== localSession.id : Boolean(sessionRef.current)) return;
       const shown = currentSegmentsRef.current.find((item) => item.id === segment.id);
-      if (!shown || (localSession && shown.translation === tr && shown.explanation === ex)) return;
+      if (!shown || (shown.translation === tr && shown.explanation === ex)) return;
+      if (complete && tr && !shown.translation) setRevealId(segment.id);
       currentSegmentsRef.current = currentSegmentsRef.current.map((item) => item.id === segment.id ? { ...item, translation: tr, explanation: ex } : item);
       setSegments(currentSegmentsRef.current);
-      if (!localSession) {
-        setTranslation(currentSegmentsRef.current.map((item) => item.translation).filter(Boolean).join('\n'));
-        setExplanation(ex);
-      }
     };
     const request = queueRef.current.then(async () => {
       try {
@@ -236,12 +246,14 @@ export default function App() {
 
   const displayPartial = (text: string) => {
     if (speechScreen.current === 'text') setManualText(text);
-    else if (speechScreen.current === 'assistant') {
+    else {
       if (!text.trim()) return;
       const next = reviseUtterance(assistantDraftRef.current, text, uid);
+      currentSpeechTime.current ??= { start: Date.now() };
+      speechTimes.current.set(next.id, currentSpeechTime.current);
       assistantDraftRef.current = next;
       setAssistantDraft(next);
-    } else setDraft(text);
+    }
   };
   const acceptSpeech = (text: string) => {
     if (speechScreen.current === 'text') setManualText(text);
@@ -261,7 +273,8 @@ export default function App() {
     if (final && text) persistFinalText(text, turn);
     setLiveDrafts((items) => {
       if (final) return items.filter(({ id }) => id !== turn.id);
-      if (items.some(({ id }) => id === turn.id)) return items.map((item) => item.id === turn.id ? turn : item);
+      if (items.some(({ id }) => id === turn.id)) return items.map((item) => item.id === turn.id ? { ...turn, start: turn.start ?? item.start } : item);
+      if (!turn.start) return [...items, { ...turn, start: Date.now() }];
       return [...items, turn];
     });
   };
@@ -273,7 +286,7 @@ export default function App() {
     assistantDraftRef.current = null;
     setAssistantDraft(null);
     speechScreen.current = 'home';
-    if (activeEngine.current !== 'qwen-live') setDraft('');
+    currentSpeechTime.current = null;
     activeEngine.current = null;
     setListening(false);
     setRecognitionStarting(false);
@@ -284,6 +297,12 @@ export default function App() {
     if (activeEngine.current !== 'phone') return;
     setListening(true); setRecognitionStarting(false); setRecognitionError('');
   });
+  const markSpeech = (speaking: boolean) => {
+    if (speaking) currentSpeechTime.current = { start: Date.now() };
+    else if (currentSpeechTime.current) currentSpeechTime.current.end = Date.now();
+  };
+  useSpeechRecognitionEvent('speechstart', () => { if (activeEngine.current === 'phone') markSpeech(true); });
+  useSpeechRecognitionEvent('speechend', () => { if (activeEngine.current === 'phone') markSpeech(false); });
   useSpeechRecognitionEvent('result', (event) => {
     if (activeEngine.current !== 'phone') return;
     const text = event.results[0]?.transcript?.trim() ?? '';
@@ -293,6 +312,7 @@ export default function App() {
   });
   useSpeechRecognitionEvent('end', () => {
     if (activeEngine.current === 'phone') finishSpeech();
+    phoneStopped.current?.();
   });
   useSpeechRecognitionEvent('error', (event) => {
     if (activeEngine.current !== 'phone') return;
@@ -304,13 +324,16 @@ export default function App() {
     if (activeEngine.current === 'phone') ExpoSpeechRecognitionModule.stop();
   };
   const leaveSpeech = (next: Screen) => {
+    cancelDictation(false);
     if (activeEngine.current === 'phone') ExpoSpeechRecognitionModule.abort();
     if (activeEngine.current === 'qwen' || activeEngine.current === 'qwen-live') qwen.cancel();
     finishSpeech();
+    setRevealId(undefined);
     setRecognitionError('');
     setScreen(next);
   };
   const startListening = async (lang = sourceLanguage) => {
+    if (dictation.current) return;
     setRecognitionError('');
     if (activeEngine.current) { stopListening(); return; }
     activeEngine.current = speechEngine;
@@ -330,6 +353,7 @@ export default function App() {
         onPartial: displayPartial,
         onFinal: acceptSpeech,
         onEnd: finishSpeech,
+        onSpeech: markSpeech,
       });
       return;
     }
@@ -343,6 +367,114 @@ export default function App() {
     }
   };
 
+  function releaseDictation(resume: boolean) {
+    const capture = dictation.current;
+    if (!capture) return [];
+    dictation.current = null;
+    clearTimeout(capture.timer);
+    const frames = qwen.finishDictation();
+    if (resume && capture.engine) {
+      resumeToken.current = capture;
+      const resumeTranslation = () => {
+        if (resumeToken.current !== capture) return;
+        resumeToken.current = null;
+        if (!activeEngine.current) void startListening((sessionRef.current?.source_language as Language | undefined) ?? sourceLanguage);
+      };
+      if (capture.waiting) void capture.waiting.then((stopped) => {
+        if (stopped) resumeTranslation();
+        else if (resumeToken.current === capture) resumeToken.current = null;
+      });
+      else resumeTranslation();
+    }
+    return frames;
+  }
+
+  function cancelDictation(resume = true) {
+    if (!resume) resumeToken.current = null;
+    releaseDictation(resume);
+    dictateRequest.current?.abort();
+    dictateRequest.current = null;
+    retryDictation.current = null;
+    setDictationState('idle');
+    setDictationError('');
+  }
+
+  async function submitDictation(frames: string[], language: DictationLanguage) {
+    if (!frames.length) {
+      setDictationState('idle');
+      setDictationError('لم يُسجّل صوت. حاول مرة أخرى.');
+      return;
+    }
+    const controller = new AbortController();
+    dictateRequest.current = controller;
+    retryDictation.current = { frames, language };
+    setDictationError('');
+    setDictationState('transcribing');
+    try {
+      const text = await transcribeQuestion(frames, language, controller.signal);
+      if (dictateRequest.current !== controller) return;
+      setQuestion((previous) => previous.trim() ? `${previous.trim()} ${text}` : text);
+      retryDictation.current = null;
+      setDictationState('idle');
+    } catch (error) {
+      if (dictateRequest.current !== controller) return;
+      setDictationState('failed');
+      setDictationError(error instanceof Error ? error.message : 'تعذّر تفريغ السؤال الصوتي.');
+    } finally {
+      if (dictateRequest.current === controller) dictateRequest.current = null;
+    }
+  }
+
+  function confirmDictation(language = languageForDictation.current) {
+    if (dictation.current) {
+      const frames = releaseDictation(true);
+      void submitDictation(frames, language);
+    } else if (retryDictation.current) {
+      const requested = retryDictation.current;
+      void submitDictation(requested.frames, requested.language);
+    }
+  }
+
+  async function startDictation() {
+    if (dictation.current || dictateRequest.current || resumeToken.current || recognitionStarting) return;
+    Keyboard.dismiss();
+    const capture: DictationCapture = { engine: activeEngine.current };
+    dictation.current = capture;
+    setDictationState('starting');
+    setDictationError('');
+    try {
+      if (capture.engine === 'phone') {
+        capture.waiting = new Promise<boolean>((resolve) => {
+          const timer = setTimeout(() => { phoneStopped.current = null; resolve(false); }, 4000);
+          phoneStopped.current = () => { clearTimeout(timer); phoneStopped.current = null; resolve(true); };
+          ExpoSpeechRecognitionModule.stop();
+        });
+        const stopped = await capture.waiting;
+        capture.waiting = undefined;
+        if (!stopped) throw new Error('تعذّر إيقاف التقاط محرك الهاتف مؤقتًا.');
+      }
+      if (dictation.current !== capture) return;
+      await qwen.startDictation();
+      if (dictation.current !== capture) return;
+      setDictationState('recording');
+      capture.timer = setTimeout(confirmDictation, dictationLimitMs);
+    } catch (error) {
+      if (dictation.current !== capture) return;
+      releaseDictation(true);
+      setDictationState('idle');
+      setDictationError(error instanceof Error ? error.message : 'تعذّر تشغيل الإملاء.');
+    }
+  }
+
+  const stopDictationOnBackground = useRef(cancelDictation);
+  stopDictationOnBackground.current = cancelDictation;
+  useEffect(() => {
+    const subscription = AppState.addEventListener('change', (state) => {
+      if (state === 'background') stopDictationOnBackground.current(false);
+    });
+    return () => subscription.remove();
+  }, []);
+
   const openNewSession = (assistant = builtIns[1]) => {
     setAssistantChoice(assistant); setSessionTitle(''); setSessionContext(''); setFocus([]);
     setSourceLanguage('zh-CN'); setTargetLanguage('ar-SA'); setScreen('newSession');
@@ -350,6 +482,7 @@ export default function App() {
   const beginSession = async () => {
     if (deletionInFlight.current === 'all' || creatingSession.current) return;
     if (!sessionTitle.trim()) { Alert.alert('اسم الجلسة مطلوب', 'اكتب اسماً قصيراً للجلسة قبل البدء.'); return; }
+    speechTimes.current.clear();
     creatingSession.current = true;
     setBusy(true);
     try {
@@ -357,7 +490,7 @@ export default function App() {
       setCurrentSession(session); sessionRef.current = session; setSegments([]); currentSegmentsRef.current = []; setMessages([]); currentMessagesRef.current = [];
       legacySummaryEligible.current = null;
       setAnalysisError(''); setAnswering(false); setAnswerDraft(''); setSummaryPending(false); setQuestion('');
-      setTranslation(''); setExplanation(''); setDraft(''); savedFinalRef.current = ''; setSessions((items) => [session, ...items]); setScreen('assistant');
+      savedFinalRef.current = ''; setSessions((items) => [session, ...items]); setScreen('assistant');
     } catch (error) { Alert.alert('تعذّر حفظ الجلسة', error instanceof Error ? error.message : 'تحقق من الإنترنت وحاول مجدداً.'); }
     finally { creatingSession.current = false; setBusy(false); }
   };
@@ -386,9 +519,7 @@ export default function App() {
         && !fresh.assistant_memory?.revision ? session.id : null;
       setQuestion(''); setAnswering(inFlightQuestions.current.has(session.id)); setAnswerDraft('');
       setSummaryPending(inFlightSummaries.current.has(session.id));
-      setTranslation(parts.map((item) => item.translation).filter(Boolean).join('\n'));
-      setExplanation(parts.map((item) => item.explanation).filter(Boolean).join('\n\n'));
-      savedFinalRef.current = ''; setDraft(''); setScreen('assistant');
+      savedFinalRef.current = ''; setScreen('assistant');
       batches.resume(fresh, parts, profile);
     } catch (error) {
       if (!sessionUnavailable(session.id)) Alert.alert('تعذّر فتح الجلسة', error instanceof Error ? error.message : 'حاول مرة أخرى.');
@@ -447,6 +578,7 @@ export default function App() {
     try { storePendingQuestions(currentSession.id, [...pendingQuestions(currentSession.id), message]); }
     catch { Alert.alert('تعذّر حفظ السؤال على الجهاز.'); return; }
     currentMessagesRef.current = [...currentMessagesRef.current, message]; setMessages(currentMessagesRef.current); setQuestion('');
+    Keyboard.dismiss();
     void answerQuestion(currentSession, message);
   };
   const summarize = async () => {
@@ -502,6 +634,7 @@ export default function App() {
 
       const current = sessionRef.current;
       if (current && removed.has(current.id)) {
+        cancelDictation(false);
         if (speechScreen.current === 'assistant') {
           if (activeEngine.current === 'phone') ExpoSpeechRecognitionModule.abort();
           if (activeEngine.current === 'qwen' || activeEngine.current === 'qwen-live') qwen.cancel(true);
@@ -514,7 +647,7 @@ export default function App() {
         savedFinalRef.current = '';
         setCurrentSession(null);
         setSegments([]); setMessages([]);
-        setDraft(''); setQuestion(''); setAnswerDraft(''); setTranslation(''); setExplanation('');
+        setQuestion(''); setAnswerDraft('');
         setAnswering(false); setSummaryPending(false); setAnalysisError(''); setRecognitionError('');
         setScreen((previous) => previous === 'assistant' ? 'history' : previous);
       }
@@ -564,12 +697,13 @@ export default function App() {
   };
 
   const switchTab = (next: Screen) => {
-    if (next === 'live' && sessionRef.current) {
+    if (next === 'live') {
+      speechTimes.current.clear();
+      setRevealId(undefined);
       sessionRef.current = null;
       setCurrentSession(null);
       currentSegmentsRef.current = [];
       setSegments([]);
-      setTranslation('');
     }
     setScreen(next); setBackendError('');
   };
@@ -584,10 +718,12 @@ export default function App() {
       {screen === 'assistants' && <AssistantList assistants={assistants} onChoose={openNewSession} onAdd={() => switchTab('addAssistant')} onTab={switchTab} />}
       {screen === 'history' && <HistoryScreen sessions={sessions} deleting={deleting} onOpen={openSession} onOptions={showSessionOptions} onTab={switchTab} />}
       {screen === 'newSession' && <NewSessionScreen assistants={assistants} assistant={assistantChoice} title={sessionTitle} context={sessionContext} source={sourceLanguage} target={targetLanguage} focus={focus} busy={busy} onBack={() => setScreen('assistants')} onAssistant={setAssistantChoice} onTitle={setSessionTitle} onContext={setSessionContext} onSource={setSourceLanguage} onTarget={setTargetLanguage} onFocus={setFocus} onBegin={beginSession} />}
-      {screen === 'live' && <LiveScreen source={sourceLanguage} target={targetLanguage} draft={liveDrafts.map(withSpeaker).filter(Boolean).join('\n') || draft} translation={[translation, ...liveDrafts.map((turn) => turn.translation)].filter(Boolean).join('\n')} busy={busy} listening={listening} starting={recognitionStarting} error={recognitionError} onBack={() => leaveSpeech('home')} onPick={setLanguagePicker} onSwap={() => { setSourceLanguage(targetLanguage); setTargetLanguage(sourceLanguage); }} onMic={() => void startListening()} onStop={stopListening} />}
-      {screen === 'assistant' && <AssistantConversation key={currentSession?.id} session={currentSession} assistant={selectedAssistant} segments={segments} messages={messages} draft={assistantDraft} liveDrafts={liveDrafts} font={conversationFont} question={question} answering={answering} answeringQuestionId={currentSession ? inFlightQuestions.current.get(currentSession.id) : undefined} answerDraft={answerDraft} summaryPending={summaryPending} analysisError={analysisError} listening={listening} starting={recognitionStarting} error={recognitionError} onBack={() => leaveSpeech('history')} onStop={stopListening} onMic={() => void startListening((currentSession?.source_language as Language | undefined) ?? sourceLanguage)} onQuestion={setQuestion} onAsk={askAssistant} onRetryQuestion={(message) => { if (currentSession) void answerQuestion(currentSession, message); }} onRetryAnalysis={() => { if (currentSession) { setAnalysisError(''); batches.retry(currentSession.id, selectedAssistant); } }} onSummary={() => void summarize()} onShare={() => void shareSession()} />}
+      {screen === 'live' && <LiveScreen source={sourceLanguage} target={targetLanguage} segments={segments} draft={assistantDraft} liveDrafts={liveDrafts} times={speechTimes.current} revealId={revealId} showPinyin={showPinyin} listening={listening} starting={recognitionStarting} error={recognitionError} onBack={() => leaveSpeech('home')} onPick={setLanguagePicker} onSwap={() => { setSourceLanguage(targetLanguage); setTargetLanguage(sourceLanguage); }} onMic={() => void startListening()} onStop={stopListening} />}
+      {screen === 'assistant' && <AssistantConversation key={currentSession?.id} session={currentSession} assistant={selectedAssistant} segments={segments} messages={messages} draft={assistantDraft} liveDrafts={liveDrafts} times={speechTimes.current} revealId={revealId} showPinyin={showPinyin} font={conversationFont} question={question} answering={answering} answeringQuestionId={currentSession ? inFlightQuestions.current.get(currentSession.id) : undefined} answerDraft={answerDraft} summaryPending={summaryPending} analysisError={analysisError} listening={listening} starting={recognitionStarting} error={recognitionError} onBack={() => leaveSpeech('history')} onStop={stopListening} onMic={() => void startListening((currentSession?.source_language as Language | undefined) ?? sourceLanguage)} onQuestion={setQuestion} onAsk={askAssistant} dictationState={dictationState} dictationLanguage={dictationLanguage} dictationError={dictationError}
+        onDictationLanguage={(language) => { languageForDictation.current = language; setDictationLanguage(language); }}
+        onDictationStart={() => void startDictation()} onDictationConfirm={() => confirmDictation()} onDictationCancel={() => cancelDictation()} onRetryQuestion={(message) => { if (currentSession) void answerQuestion(currentSession, message); }} onRetryAnalysis={() => { if (currentSession) { setAnalysisError(''); batches.retry(currentSession.id, selectedAssistant); } }} onSummary={() => void summarize()} onShare={() => void shareSession()} />}
       {screen === 'text' && <TextTranslationScreen source={sourceLanguage} target={targetLanguage} text={manualText} result={manualTranslation} busy={busy} listening={listening} starting={recognitionStarting} error={recognitionError} onBack={() => leaveSpeech('home')} onSource={setSourceLanguage} onTarget={setTargetLanguage} onSwap={() => { setSourceLanguage(targetLanguage); setTargetLanguage(sourceLanguage); }} onText={setManualText} onTranslate={() => void translateManual()} onMic={() => void startListening(sourceLanguage)} />}
-      {screen === 'settings' && <SettingsScreen font={conversationFont} onFontChange={(font) => { saveConversationFont(font); setConversationFont(font); }} engine={speechEngine} onEngineChange={(engine) => { localStorage.setItem(speechEngineKey, engine); setSpeechEngine(engine); }} onBack={() => setScreen('home')} onManageData={() => setScreen('savedData')} />}
+      {screen === 'settings' && <SettingsScreen pinyin={showPinyin} onPinyin={(value) => { savePinyin(value); setShowPinyin(value); }} font={conversationFont} onFontChange={(font) => { saveConversationFont(font); setConversationFont(font); }} engine={speechEngine} onEngineChange={(engine) => { localStorage.setItem(speechEngineKey, engine); setSpeechEngine(engine); }} onBack={() => setScreen('home')} onManageData={() => setScreen('savedData')} />}
       {screen === 'savedData' && <SavedDataScreen deleting={deleting === 'all'} onBack={() => setScreen('settings')} onDelete={confirmDeleteAll} />}
       {screen === 'addAssistant' && <AddAssistantScreen name={newName} description={newDescription} duties={newDuties} skills={newSkills} onBack={() => setScreen('assistants')} onName={setNewName} onDescription={setNewDescription} onDuties={setNewDuties} onSkills={setNewSkills} onSave={() => void saveCustomAssistant()} />}
       {languagePicker && <LanguagePicker value={languagePicker === 'source' ? sourceLanguage : targetLanguage} onClose={() => setLanguagePicker(null)} onChoose={(value) => { languagePicker === 'source' ? setSourceLanguage(value) : setTargetLanguage(value); setLanguagePicker(null); }} />}
@@ -666,27 +802,102 @@ function HistoryScreen({ sessions, deleting, onOpen, onOptions, onTab }: {
   </ScreenFrame>;
 }
 
-function LiveScreen({ source, target, draft, translation, busy, listening, starting, error, onBack, onPick, onSwap, onMic, onStop }: { source: Language; target: Language; draft: string; translation: string; busy: boolean; listening: boolean; starting: boolean; error: string; onBack: () => void; onPick: (key: 'source' | 'target') => void; onSwap: () => void; onMic: () => void; onStop: () => void }) {
-  return <View style={styles.standalone}><AppHeader title="الترجمة المباشرة" onBack={onBack} /><View style={styles.languageRow}><Pressable style={styles.languageButton} onPress={() => onPick('target')} disabled={listening || starting}><Text style={styles.languageLabel}>{languageName(target)}⌄</Text></Pressable><Pressable style={styles.swapButton} onPress={onSwap} disabled={listening || starting}><Text style={styles.swapGlyph}>←</Text></Pressable><Pressable style={styles.languageButton} onPress={() => onPick('source')} disabled={listening || starting}><Text style={styles.languageLabel}>{languageName(source)}⌄</Text></Pressable></View><View style={styles.liveCard}><ScrollView><Text style={styles.liveSource}>{draft || (listening ? 'أستمع إليك…' : 'تحدث ليظهر الكلام هنا…')}</Text>{translation ? <Text style={styles.liveTranslation}>{translation}</Text> : busy ? <Text style={styles.helperText}>جارٍ ترجمة العبارة…</Text> : null}</ScrollView></View><Text style={styles.micHint}>{error || 'اضغط للتحدث'}</Text><Pressable onPress={listening ? onStop : onMic} disabled={starting} style={[styles.micLarge, listening && styles.micListening]}><Text style={styles.micLargeGlyph}>{starting ? '…' : listening ? '■' : '♩'}</Text></Pressable></View>;
+
+type TranscriptProps = {
+  segments: KhateerSegment[]; draft: UtteranceDraft | null; liveDrafts: LiveUtterance[];
+  times: Map<string, SpeechTiming>; showPinyin: boolean; revealId?: string;
+};
+
+function LiveScreen({ source, target, listening, starting, error, onBack, onPick, onSwap, onMic, onStop, ...content }: TranscriptProps & {
+  source: Language; target: Language; listening: boolean; starting: boolean; error: string;
+  onBack: () => void; onPick: (key: 'source' | 'target') => void; onSwap: () => void; onMic: () => void; onStop: () => void;
+}) {
+  const follow = useFollowLatest();
+  return <View style={styles.standalone}>
+    <AppHeader title="الترجمة المباشرة" onBack={onBack} />
+    <View style={styles.languageRow}>
+      <Pressable style={styles.languageButton} onPress={() => onPick('target')} disabled={listening || starting}><Text style={styles.languageLabel}>{languageName(target)}⌄</Text></Pressable>
+      <Pressable style={styles.swapButton} onPress={onSwap} disabled={listening || starting}><Text style={styles.swapGlyph}>←</Text></Pressable>
+      <Pressable style={styles.languageButton} onPress={() => onPick('source')} disabled={listening || starting}><Text style={styles.languageLabel}>{languageName(source)}⌄</Text></Pressable>
+    </View>
+    <View style={styles.liveCard}><ScrollView {...follow.scrollProps}>
+      <TranscriptRows {...content} fontOffset={3} />
+    </ScrollView><LatestButton visible={!follow.atLatest} label="العودة إلى أحدث ترجمة" onPress={follow.returnToLatest} /></View>
+    {!!error && <Text style={styles.errorText}>{error}</Text>}
+    <RecordingButton listening={listening} starting={starting} onMic={onMic} onStop={onStop} />
+  </View>;
 }
+
+function TranslationLine({ text, reveal, fontOffset, showPinyin, onCopy }: {
+  text: string; reveal: boolean; fontOffset: number; showPinyin: boolean; onCopy?: (text: string) => void;
+}) {
+  const [visible, setVisible] = useState<{ text: string; count: number }>();
+  const steps = useMemo(() => reveal ? revealSteps(text) : [], [reveal, text]);
+  useEffect(() => {
+    if (!reveal || steps.length < 2) return;
+    setVisible({ text, count: Math.ceil(steps.length / 3) });
+    const advance = setTimeout(() => setVisible({ text, count: Math.ceil(steps.length * 2 / 3) }), 30);
+    const done = setTimeout(() => setVisible({ text, count: steps.length }), 65);
+    return () => { clearTimeout(advance); clearTimeout(done); };
+  }, [reveal, steps, text]);
+  const rendered = reveal && steps.length > 1
+    ? steps.slice(0, visible?.text === text ? visible.count : Math.ceil(steps.length / 3)).join('') : text;
+  return <>
+    <Text onLongPress={onCopy ? () => onCopy(text) : undefined} style={[styles.assistantSegmentTranslation, textDirection(text),
+      { fontSize: 18 + fontOffset, lineHeight: 28 + fontOffset }]}>{rendered}</Text>
+    {showPinyin && <Pronunciation text={rendered} />}
+  </>;
+}
+
+function Pronunciation({ text }: { text: string }) {
+  const rendered = useMemo(() => chinesePronunciation(text), [text]);
+  return rendered ? <Text style={styles.pinyinLine}>{rendered}</Text> : null;
+}
+
+const textDirection = (text: string) => /\p{Script=Arabic}/u.test(text.replace(/^المتحدث \d+: /u, ''))
+  && !hasHanzi(text) ? styles.assistantArabic : styles.assistantChinese;
+
 const AssistantUtterance = memo(function AssistantUtterance({
-  id, text, translation, partial, highlightOpacity, sourceLanguage, targetLanguage, onPosition, onCopy, fontOffset,
+  id, text, translation, partial, highlightOpacity, onPosition, onCopy, fontOffset, boundary, showPinyin, reveal,
 }: {
   id: string; text: string; translation: string; partial: boolean; highlightOpacity?: Animated.Value;
-  onCopy: (text: string) => void; fontOffset: number;
-  sourceLanguage?: string; targetLanguage?: string; onPosition: (id: string, y: number) => void;
+  onCopy?: (text: string) => void; fontOffset: number; onPosition?: (id: string, y: number) => void;
+  boundary: boolean; showPinyin: boolean; reveal: boolean;
 }) {
-  return <View collapsable={false} onLayout={({ nativeEvent }) => onPosition(id, nativeEvent.layout.y)}
-    style={styles.assistantUtterance}>
+  return <View collapsable={false} onLayout={onPosition ? ({ nativeEvent }) => onPosition(id, nativeEvent.layout.y) : undefined}
+    style={[styles.assistantUtterance, boundary && styles.paragraphBoundary]}>
     {highlightOpacity && <Animated.View pointerEvents="none" style={[styles.highlightedSegment, { opacity: highlightOpacity }]} />}
-    <Text onLongPress={() => onCopy(text)} style={[styles.assistantOriginal, partial && styles.assistantPartial,
-      sourceLanguage === 'zh-CN' ? styles.assistantChinese : styles.assistantArabic,
-      { fontSize: 14 + fontOffset, lineHeight: 22 + fontOffset }]}>{text}</Text>
-    {!!translation && <Text onLongPress={() => onCopy(translation)} style={[styles.assistantSegmentTranslation,
-      targetLanguage === 'zh-CN' ? styles.assistantChinese : styles.assistantArabic,
-      { fontSize: 18 + fontOffset, lineHeight: 28 + fontOffset }]}>{translation}</Text>}
+    {!!text && <Text onLongPress={onCopy ? () => onCopy(text) : undefined} style={[styles.assistantOriginal, partial && styles.assistantPartial,
+      textDirection(text), { fontSize: 14 + fontOffset, lineHeight: 22 + fontOffset }]}>{text}</Text>}
+    {showPinyin && <Pronunciation text={text} />}
+    {!!translation && <TranslationLine text={translation} reveal={reveal} fontOffset={fontOffset} showPinyin={showPinyin} onCopy={onCopy} />}
   </View>;
 });
+
+function TranscriptRows({ segments, draft, liveDrafts, times, revealId, showPinyin, fontOffset, onPosition, onCopy, highlight, highlightOpacity }: TranscriptProps & {
+  fontOffset: number; onPosition?: (id: string, y: number) => void; onCopy?: (text: string) => void;
+  highlight?: string | null; highlightOpacity?: Animated.Value;
+}) {
+  const rows = segments.map((segment) => ({
+    id: segment.id, text: segment.source_text, translation: segment.translation, partial: false,
+    ...(times.get(segment.id) ?? { start: Date.parse(segment.created_at) }),
+    speaker: speakerNumber(segment.source_text) || undefined,
+  }));
+  const ids = new Set(rows.map(({ id }) => id));
+  if (draft && !ids.has(draft.id)) rows.push({
+    ...draft, translation: '', partial: true, ...(times.get(draft.id) ?? { start: Date.now() }), speaker: undefined,
+  });
+  for (const turn of liveDrafts) {
+    if (!ids.has(turn.id)) rows.push({ ...turn, text: withSpeaker(turn), partial: true, start: turn.start ?? Date.now(), speaker: turn.speaker });
+  }
+  rows.sort((a, b) => a.start - b.start);
+  const starts = paragraphStarts(rows);
+  return rows.length ? rows.map((row, index) =>
+    <AssistantUtterance key={row.id} {...row} boundary={index > 0 && starts.has(row.id)} showPinyin={showPinyin}
+      fontOffset={fontOffset} onPosition={onPosition} onCopy={onCopy} reveal={revealId === row.id}
+      highlightOpacity={highlight === row.id ? highlightOpacity : undefined} />)
+    : <Text style={styles.assistantSecondary}>ابدأ التحدث لعرض النص هنا.</Text>;
+}
 
 const noSources: AssistantSource[] = [];
 
@@ -714,17 +925,20 @@ const AssistantTurn = memo(function AssistantTurn({ text, chatSize, copy, user, 
   </View>;
 });
 
-type AssistantConversationProps = {
+type AssistantConversationProps = TranscriptProps & {
   session: KhateerSession | null; assistant: KhateerAssistant; segments: KhateerSegment[]; messages: KhateerMessage[];
   draft: UtteranceDraft | null; liveDrafts: LiveUtterance[]; font: ConversationFont; question: string; answering: boolean; answeringQuestionId?: string; answerDraft: string; summaryPending: boolean; analysisError: string;
   listening: boolean; starting: boolean; error: string; onBack: () => void; onMic: () => void; onStop: () => void;
   onQuestion: (text: string) => void; onAsk: () => void; onRetryQuestion: (message: KhateerMessage) => void;
   onRetryAnalysis: () => void; onSummary: () => void; onShare: () => void;
+  dictationState: DictationState; dictationLanguage: DictationLanguage; dictationError: string;
+  onDictationLanguage: (lang: DictationLanguage) => void; onDictationStart: () => void; onDictationConfirm: () => void; onDictationCancel: () => void;
 };
 
 function AssistantConversation({
-  session, assistant, segments, messages, draft, liveDrafts, font, question, answering, answeringQuestionId, answerDraft, summaryPending, analysisError,
+  session, assistant, segments, messages, draft, liveDrafts, times, revealId, showPinyin, font, question, answering, answeringQuestionId, answerDraft, summaryPending, analysisError,
   listening, starting, error, onBack, onMic, onStop, onQuestion, onAsk, onRetryQuestion, onRetryAnalysis, onSummary, onShare,
+  dictationState, dictationLanguage, dictationError, onDictationLanguage, onDictationStart, onDictationConfirm, onDictationCancel,
 }: AssistantConversationProps) {
   const transcript = useFollowLatest();
   const conversation = useFollowLatest();
@@ -737,12 +951,13 @@ function AssistantConversation({
   const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const copyActive = useRef(true);
   const [inputHeight, setInputHeight] = useState(40);
+  const recordingQuestion = dictationState === 'starting' || dictationState === 'recording';
+  const hasQuestion = !!question.trim();
   const fontOffset = conversationFontOffset(font);
   const chatSize = useMemo(() => ({ fontSize: 16 + fontOffset, lineHeight: 26 + fontOffset }), [fontOffset]);
 
   const segmentPositions = useRef(new Map<string, number>());
   const pendingJump = useRef<string | null>(null);
-  const rows = useMemo(() => visibleUtterances(segments, null), [segments]);
   const structure = useRef(segments);
   if (!sameTranscriptStructure(structure.current, segments)) structure.current = segments;
   const sourceSegments = structure.current;
@@ -833,19 +1048,6 @@ function AssistantConversation({
     <Text accessibilityLiveRegion="polite" style={styles.actionChipText}>{copyNotice}</Text>
   </View> : null;
 
-  const sourceLanguage = session?.source_language;
-  const targetLanguage = session?.target_language;
-  const utteranceProps = useMemo(() => ({ sourceLanguage, targetLanguage, onPosition, onCopy: copy, fontOffset }),
-    [sourceLanguage, targetLanguage, onPosition, copy, fontOffset]);
-  const savedUtterances = useMemo(() => rows.map((row) =>
-    <AssistantUtterance key={row.id} {...row} {...utteranceProps}
-      highlightOpacity={highlight === row.id ? highlightOpacity : undefined} />
-  ), [rows, utteranceProps, highlight, highlightOpacity]);
-  // Keep the draft and its final form in the same keyed children array.
-  const transcriptRows = draft && !segmentIds.has(draft.id)
-    ? [...savedUtterances, <AssistantUtterance key={draft.id} {...draft} {...utteranceProps} partial translation="" />]
-    : liveDrafts.length ? [...savedUtterances, ...liveDrafts.filter(({ id }) => !segmentIds.has(id)).map((turn) =>
-      <AssistantUtterance key={turn.id} id={turn.id} text={turn.text ? withSpeaker(turn) : ''} translation={turn.translation} {...utteranceProps} partial />)] : savedUtterances;
   const savedChatRows = useMemo(() => items.map((item) => {
     const user = item.message?.role === 'user' ? item.message : undefined;
     const retry = !answering && user?.assistant_meta?.version === 1 && !answered.has(user.id);
@@ -867,15 +1069,12 @@ function AssistantConversation({
           <Text numberOfLines={1} style={styles.assistantSecondary}>{assistant.name}</Text>
         </View>
       </View>
-      <ConversationSplit transcript={<>
+      <ConversationSplit microphone={<RecordingButton listening={listening && !recordingQuestion} starting={starting || recordingQuestion} onMic={onMic} onStop={onStop} />} transcript={<>
         <ScrollView {...transcript.scrollProps} style={styles.assistantScroll} keyboardShouldPersistTaps="always" removeClippedSubviews={false}>
-          {transcriptRows}
-          {!transcriptRows.length && <Text style={styles.assistantSecondary}>ابدأ التحدث لعرض النص هنا.</Text>}
+          <TranscriptRows segments={segments} draft={draft} liveDrafts={liveDrafts} times={times} revealId={revealId} showPinyin={showPinyin}
+            fontOffset={fontOffset} onPosition={onPosition} onCopy={copy} highlight={highlight} highlightOpacity={highlightOpacity} />
         </ScrollView>
-        <View>
-          <RecordingButton listening={listening} starting={starting} onMic={onMic} onStop={onStop} />
-          <LatestButton visible={!transcript.atLatest} label="العودة إلى أحدث ترجمة" onPress={transcript.returnToLatest} />
-        </View>
+        <LatestButton visible={!transcript.atLatest} label="العودة إلى أحدث ترجمة" onPress={transcript.returnToLatest} />
       </>} assistant={<>
         <ScrollView {...conversation.scrollProps} style={styles.assistantScroll} contentContainerStyle={styles.chatScrollContent} keyboardShouldPersistTaps="always">
           {chatRows}
@@ -894,16 +1093,36 @@ function AssistantConversation({
           <Text style={styles.actionChipText}>أهم النقاط السابقة</Text>
         </Pressable>
       </View>
-      <View style={styles.composer}>
+      {!!dictationError && <Text accessibilityLiveRegion="polite" style={styles.errorText}>{dictationError}</Text>}
+      {dictationState === 'idle' ? <View style={styles.composer}>
         <TextInput value={question} onChangeText={onQuestion} placeholder="اكتب سؤالك…" accessibilityLabel="سؤال المساعد"
           multiline submitBehavior="newline" textAlignVertical="top" placeholderTextColor={C.muted}
           onContentSizeChange={({ nativeEvent }) => setInputHeight(Math.max(40, Math.min(86, Math.ceil(nativeEvent.contentSize.height))))}
-          style={[styles.composerInput, { height: inputHeight }]} />
-        <Pressable accessibilityRole="button" accessibilityLabel="إرسال السؤال" onPress={onAsk}
-          disabled={answering || !question.trim()} style={[styles.sendCircle, (answering || !question.trim()) && styles.sendDisabled]}>
-          <ConversationIcon name="up" color={C.ink} />
+          style={[styles.composerInput, { height: hasQuestion ? inputHeight : 40 }]} />
+        <Pressable accessibilityRole="button" accessibilityLabel={hasQuestion ? 'إرسال السؤال' : 'إملاء سؤال للمساعد'}
+          onPress={hasQuestion ? onAsk : onDictationStart} disabled={hasQuestion ? answering : starting}
+          style={[styles.sendCircle, (hasQuestion ? answering : starting) && styles.sendDisabled]}>
+          <ConversationIcon name={hasQuestion ? 'send' : 'mic'} color={C.ink} />
         </Pressable>
-      </View>
+      </View> : <View style={styles.dictationPanel}>
+        <Text accessibilityLiveRegion="polite" style={styles.actionChipText}>
+          {dictationState === 'starting' ? 'تهيئة الميكروفون…' : dictationState === 'recording' ? 'سجّل سؤالك الصوتي' :
+            dictationState === 'transcribing' ? 'جارٍ تحويل السؤال إلى نص…' : 'يمكنك إعادة تفريغ التسجيل'}
+        </Text>
+        {recordingQuestion && <View style={styles.actionRow}>
+          {([{ id: 'ar', label: 'العربية' }, { id: 'zh', label: '中文' }, { id: 'en', label: 'English' }] as const).map(({ id, label }) =>
+            <Pressable key={id} accessibilityRole="radio" accessibilityState={{ checked: id === dictationLanguage }}
+              style={[styles.actionChip, id === dictationLanguage && styles.selectedChoice]} onPress={() => onDictationLanguage(id)}>
+              <Text style={styles.actionChipText}>{label}</Text>
+            </Pressable>)}
+        </View>}
+        <View style={styles.actionRow}>
+          <Pressable accessibilityRole="button" style={styles.actionChip} onPress={onDictationCancel}><Text style={styles.actionChipText}>إلغاء الإملاء</Text></Pressable>
+          {(dictationState === 'recording' || dictationState === 'failed') && <Pressable accessibilityRole="button" style={styles.actionChip} onPress={onDictationConfirm}>
+            <Text style={styles.actionChipText}>{dictationState === 'failed' ? 'إعادة التفريغ' : 'تأكيد التسجيل'}</Text>
+          </Pressable>}
+        </View>
+      </View>}
       {copyFeedback}
       <Modal visible={highlightsOpen || sourceChoices !== null} transparent animationType="fade" onRequestClose={closeOverlay}>
         <View style={styles.highlightsBackdrop}>
@@ -1026,7 +1245,8 @@ function NewSessionScreen({ assistants, assistant, title, context, source, targe
 function AddAssistantScreen({ name, description, duties, skills, onBack, onName, onDescription, onDuties, onSkills, onSave }: { name: string; description: string; duties: string; skills: string; onBack: () => void; onName: (s: string) => void; onDescription: (s: string) => void; onDuties: (s: string) => void; onSkills: (s: string) => void; onSave: () => void }) {
   return <KeyboardAvoidingView style={styles.standalone} behavior={Platform.OS === 'ios' ? 'padding' : undefined}><AppHeader title="إضافة مساعد" onBack={onBack} /><ScrollView contentContainerStyle={styles.formContent} keyboardShouldPersistTaps="handled"><Field label="اسم المساعد *" value={name} onChange={onName} placeholder="مثال: مساعد المعارض" /><Field label="وصفه الوظيفي" value={description} onChange={onDescription} placeholder="ما خبرة هذا المساعد؟" /><Field label="ماذا يفعل؟" value={duties} onChange={onDuties} multiline placeholder="اكتب تعليماته ومهامه" /><Field label="المهارات (افصل بينها بفاصلة)" value={skills} onChange={onSkills} placeholder="التفاوض، الأسعار، الشحن" /><Pressable onPress={onSave} style={styles.primaryButton}><Text style={styles.primaryText}>حفظ المساعد</Text></Pressable></ScrollView></KeyboardAvoidingView>;
 }
-function SettingsScreen({ engine, onEngineChange, font, onFontChange, onBack, onManageData }: {
+function SettingsScreen({ engine, onEngineChange, font, onFontChange, onBack, onManageData, pinyin, onPinyin }: {
+  pinyin: boolean; onPinyin: (value: boolean) => void;
   font: ConversationFont; onFontChange: (font: ConversationFont) => void;
   engine: SpeechEngine; onEngineChange: (engine: SpeechEngine) => void; onBack: () => void; onManageData: () => void;
 }) {
@@ -1052,6 +1272,7 @@ function SettingsScreen({ engine, onEngineChange, font, onFontChange, onBack, on
             <Text style={styles.choiceText}>{label}</Text>
           </Pressable>)}
         </View>
+        <View style={styles.pinyinSetting}><Text style={styles.sectionLabel}>إظهار النطق الصيني (Pinyin)</Text><Switch accessibilityLabel="إظهار النطق الصيني" value={pinyin} onValueChange={onPinyin} /></View>
         <Text style={styles.settingsText}>حفظ الجلسات والمساعدين: Supabase</Text>
         <Text style={styles.settingsText}>الصور: ستتوفر لاحقاً</Text>
         <Pressable style={styles.actionChip} accessibilityRole="button" onPress={onManageData}><Text style={styles.actionChipText}>إدارة البيانات المحفوظة</Text></Pressable>
@@ -1097,7 +1318,10 @@ const styles = StyleSheet.create({
   assistantTitle: { color: '#F5F5F5', textAlign: 'right', fontFamily: 'Cairo_700Bold', fontSize: 19 },
   assistantSecondary: { color: '#B7B7B7', textAlign: 'right', fontFamily: 'Cairo_400Regular', fontSize: 12 },
   assistantScroll: { flex: 1, minHeight: 0 },
-  assistantUtterance: { marginBottom: 16, gap: 4 },
+  assistantUtterance: { marginBottom: 9, gap: 3 },
+  paragraphBoundary: { marginTop: 13, paddingTop: 7, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: '#55514C' },
+  pinyinLine: { color: '#B7B7B7', writingDirection: 'ltr', textAlign: 'left', fontSize: 12, lineHeight: 18 },
+  pinyinSetting: { alignSelf: 'stretch', flexDirection: 'row-reverse', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
   highlightedSegment: { ...StyleSheet.absoluteFill, backgroundColor: '#FFBE6026', borderRadius: 5 },
   assistantOriginal: { color: '#FFBE60', fontSize: 14, lineHeight: 22 },
   assistantPartial: { color: '#C5995B' },
@@ -1108,7 +1332,7 @@ const styles = StyleSheet.create({
   chatText: { color: '#F5F5F5', textAlign: 'right', fontFamily: 'Cairo_400Regular', fontSize: 16, lineHeight: 26 },
   userQuestion: { color: '#FFD394', fontFamily: 'Cairo_600SemiBold' },
   assistantWaiting: { color: '#B7B7B7' },
-  chatScrollContent: { paddingBottom: 35 },
+  chatScrollContent: { flexGrow: 1, justifyContent: 'flex-end', paddingBottom: 12 },
   sourceIconButton: { alignSelf: 'flex-end', width: 36, height: 35, alignItems: 'center', justifyContent: 'center' },
   sourceChoice: { flexDirection: 'row-reverse', alignItems: 'center', gap: 10, minHeight: 50, paddingVertical: 7, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: '#66615e' },
   sourceChoiceText: { flex: 1, minWidth: 0 },
@@ -1126,6 +1350,7 @@ const styles = StyleSheet.create({
   actionChip: { flex: 1, minHeight: 37, borderRadius: 13, backgroundColor: '#454241', alignItems: 'center', justifyContent: 'center', paddingHorizontal: 8 },
   actionChipText: { color: C.pale, fontFamily: 'Cairo_600SemiBold', fontSize: 12, textAlign: 'center' },
   composer: { minHeight: 50, borderRadius: 24, backgroundColor: '#3D3D3D', borderWidth: StyleSheet.hairlineWidth, borderColor: '#65615C', flexDirection: 'row', alignItems: 'flex-end', paddingHorizontal: 6, paddingVertical: 4, marginTop: 7 },
+  dictationPanel: { marginTop: 7, padding: 7, borderRadius: 18, backgroundColor: '#3D3D3D' },
   composerInput: { flex: 1, color: C.pale, textAlign: 'right', writingDirection: 'rtl', paddingHorizontal: 11, paddingTop: 6, paddingBottom: 6, fontFamily: 'Cairo_400Regular', fontSize: 14, lineHeight: 22 },
   sendCircle: { width: 40, height: 40, borderRadius: 20, backgroundColor: C.amber, alignItems: 'center', justifyContent: 'center' },
   sendDisabled: { opacity: 0.42 },

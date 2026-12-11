@@ -3,6 +3,7 @@ import { useEffect, useRef } from 'react';
 import { AppState } from 'react-native';
 import { ensureSupabaseSession } from './cloud';
 import { createLiveTranslation, type LiveUtterance } from './qwenLiveTranslation';
+import { dictationLimitMs } from './questionTranscription';
 
 export type QwenMode = { type: 'asr'; language: 'ar-SA' | 'zh-CN' } |
   { type: 'translate'; target: 'ar-SA' | 'zh-CN'; onUtterance: (turn: LiveUtterance, final: boolean) => void; newId: () => string; speakerOffset: number };
@@ -45,6 +46,7 @@ type SpeechCallbacks = {
   onPartial: (text: string) => void;
   onFinal: (text: string) => void;
   onEnd: (error?: string) => void;
+  onSpeech?: (speaking: boolean) => void;
 };
 type Run = {
   socket?: WebSocket;
@@ -56,6 +58,7 @@ type Run = {
   rotating: boolean;
   retried: boolean;
   lostAudio: boolean;
+  paused?: boolean;
   translation?: ReturnType<typeof createLiveTranslation>;
   pending: string[];
   callbacks: SpeechCallbacks;
@@ -63,17 +66,25 @@ type Run = {
 
 export function useQwenSpeech() {
   const active = useRef<Run | null>(null);
+  const dictation = useRef<{ frames: string[]; samples: number; standalone: boolean } | null>(null);
   const { stream } = useAudioStream({
     sampleRate,
     channels: 1,
     encoding: 'int16',
     onBuffer: (buffer) => {
       const run = active.current;
-      if (!run || run.stopping) return;
+      const question = dictation.current;
+      if ((!run || run.stopping || run.paused) && !question) return;
       // Split large native buffers to stay within the relay's frame limit.
       const frameSize = Math.round(buffer.sampleRate / 10) * 2;
       for (let offset = 0; offset < buffer.data.byteLength; offset += frameSize) {
-        const audio = encodeAudio(buffer.data.slice(offset, offset + frameSize), buffer.sampleRate);
+        const data = buffer.data.slice(offset, offset + frameSize);
+        const audio = encodeAudio(data, buffer.sampleRate);
+        if (question && question.samples < sampleRate * dictationLimitMs / 1000) {
+          question.frames.push(audio);
+          question.samples += Math.round(data.byteLength / 2 * sampleRate / buffer.sampleRate);
+        }
+        if (!run || run.stopping || run.paused) continue;
         const audioFrame = frame('input_audio_buffer.append', { audio });
         if (run.ready && !run.rotating && run.socket?.readyState === WebSocket.OPEN) {
           run.socket.send(audioFrame);
@@ -93,7 +104,8 @@ export function useQwenSpeech() {
     if (active.current !== run) return;
     active.current = null;
     clearTimeout(run.timer);
-    if (run.recording) stream.stop();
+    if (run.recording && !dictation.current) stream.stop();
+    if (dictation.current && run.recording) dictation.current.standalone = true;
     run.socket?.close();
     const incomplete = !discard && run.translation?.flush();
     run.callbacks.onEnd(error ?? (run.translating && (incomplete || run.lostAudio) ? interruption : undefined));
@@ -105,6 +117,7 @@ export function useQwenSpeech() {
     });
     return () => {
       subscription.remove();
+      finishDictation();
       const run = active.current;
       if (run) end(run);
     };
@@ -189,6 +202,11 @@ export function useQwenSpeech() {
                 if (run.translation) run.translation.handle(event);
                 else callbacks.onFinal(event.transcript ?? '');
                 break;
+              case 'input_audio_buffer.speech_started':
+              case 'input_audio_buffer.speech_stopped':
+                if (run.translation) run.translation.handle(event);
+                else callbacks.onSpeech?.(event.type === 'input_audio_buffer.speech_started');
+                break;
               case 'khateer.session.rotate':
                 run.rotating = true;
                 if (run.translating) socket.send(frame('session.finish'));
@@ -254,7 +272,8 @@ export function useQwenSpeech() {
     if (!run.translating && (!run.ready || run.socket?.readyState !== WebSocket.OPEN)) { end(run); return; }
     run.stopping = true;
     if (run.recording) {
-      stream.stop();
+      if (!dictation.current) stream.stop();
+      else dictation.current.standalone = true;
       run.recording = false;
     }
     if (run.translating && (!run.ready || run.rotating)) return;
@@ -263,5 +282,32 @@ export function useQwenSpeech() {
     run.timer = setTimeout(() => end(run, run.translating ? interruption : undefined), run.translating ? 10000 : 5000);
   }
 
-  return { start, stop, cancel: (discard = false) => { if (active.current) end(active.current, undefined, discard); } };
+  async function startDictation() {
+    const run = active.current;
+    if (run && (!run.recording || run.stopping)) throw new Error('انتظر حتى يستقر اتصال الترجمة ثم أعد المحاولة.');
+    const capture = { frames: [] as string[], samples: 0, standalone: !run };
+    dictation.current = capture;
+    if (run) {
+      run.paused = true;
+      return;
+    }
+    const permission = await requestRecordingPermissionsAsync();
+    if (dictation.current !== capture) return;
+    if (!permission.granted) throw new Error('يلزم السماح باستخدام الميكروفون للإملاء.');
+    await stream.start();
+    if (dictation.current !== capture && !active.current && !dictation.current) stream.stop();
+  }
+
+  function finishDictation() {
+    const capture = dictation.current;
+    dictation.current = null;
+    if (active.current?.paused) active.current.paused = false;
+    if (capture?.standalone) stream.stop();
+    return capture?.frames ?? [];
+  }
+
+  return {
+    start, stop, startDictation, finishDictation,
+    cancel: (discard = false) => { if (active.current) end(active.current, undefined, discard); },
+  };
 }
