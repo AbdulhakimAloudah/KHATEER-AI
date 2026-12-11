@@ -86,6 +86,7 @@ export default function App() {
   const [question, setQuestion] = useState('');
   const [manualText, setManualText] = useState('');
   const [manualTranslation, setManualTranslation] = useState('');
+  const liveManualResult = useRef<{ text: string; target: Language; translation: string } | null>(null);
   const [newName, setNewName] = useState('');
   const [newDescription, setNewDescription] = useState('');
   const [newDuties, setNewDuties] = useState('');
@@ -246,10 +247,13 @@ export default function App() {
     if (speechScreen.current === 'text') setManualText(text);
     else persistFinalText(text);
   };
-  const acceptLiveUtterance = (turn: LiveUtterance, final: boolean) => {
+  const acceptLiveUtterance = (turn: LiveUtterance, final: boolean, target: Language) => {
     if (activeEngine.current !== 'qwen-live') return;
-    const text = turn.text.trim() ? withSpeaker(turn) : '';
+    const text = withSpeaker({ ...turn, text: turn.text.trim() });
     if (speechScreen.current === 'text') {
+      if (final && text && turn.translation.trim()) {
+        liveManualResult.current = { text, target, translation: turn.translation };
+      }
       setManualText(text);
       setManualTranslation(turn.translation);
       return;
@@ -311,13 +315,14 @@ export default function App() {
     if (activeEngine.current) { stopListening(); return; }
     activeEngine.current = speechEngine;
     speechScreen.current = screen;
+    if (screen === 'text') liveManualResult.current = null;
     savedFinalRef.current = '';
     setRecognitionStarting(true);
     if (speechEngine !== 'phone') {
       const target = (screen === 'assistant' ? currentSession?.target_language : targetLanguage) === 'zh-CN' ? 'zh-CN' : 'ar-SA';
       await qwen.start(speechEngine === 'qwen-live'
         ? {
-          type: 'translate', target, onUtterance: acceptLiveUtterance, newId: uid,
+          type: 'translate', target, onUtterance: (turn, final) => acceptLiveUtterance(turn, final, target), newId: uid,
           speakerOffset: currentSegmentsRef.current.reduce((max, segment) => Math.max(max, speakerNumber(segment.source_text)), 0),
         }
         : { type: 'asr', language: lang }, {
@@ -398,10 +403,16 @@ export default function App() {
     } catch (error) { Alert.alert('تعذّر حفظ المساعد', error instanceof Error ? error.message : 'تحقق من الاتصال.'); }
   };
   const translateManual = async () => {
-    if (!manualText.trim()) return;
+    const text = manualText.trim();
+    if (!text || (activeEngine.current === 'qwen-live' && speechScreen.current === 'text')) return;
+    const live = liveManualResult.current;
+    if (live?.text === text && live.target === targetLanguage) {
+      setManualTranslation(live.translation);
+      return;
+    }
     setBusy(true); setManualTranslation('');
     try {
-      const result = await streamInterpretation({ text: manualText.trim(), transcript: '', context: '', assistant: builtIns[1], sourceLanguage: languageName(sourceLanguage), targetLanguage: languageName(targetLanguage), focus: [] }, (tr) => setManualTranslation(tr));
+      const result = await streamInterpretation({ text, transcript: '', context: '', assistant: builtIns[1], sourceLanguage: languageName(sourceLanguage), targetLanguage: languageName(targetLanguage), focus: [] }, (tr) => setManualTranslation(tr));
       setManualTranslation(result.translation);
     } catch (error) { Alert.alert('تعذّرت الترجمة', error instanceof Error ? error.message : 'تحقق من الإنترنت.'); }
     finally { setBusy(false); }
