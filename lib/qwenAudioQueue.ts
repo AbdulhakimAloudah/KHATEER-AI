@@ -13,8 +13,8 @@ export function createQwenAudioQueue() {
       bytes += audio.length;
       return true;
     },
-    drain(send: (audio: string) => void) {
-      while (frames.length) {
+    drain(send: (audio: string) => void, limit = Infinity) {
+      while (frames.length && limit-- > 0) {
         const audio = frames[0];
         send(audio);
         frames.shift();

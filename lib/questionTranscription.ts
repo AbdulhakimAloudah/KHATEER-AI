@@ -1,6 +1,8 @@
 import { ensureSupabaseSession } from './cloud';
-import { dictationSampleRate } from './dictationAudio';
+import { dictationSampleRate, encodePcmBase64 } from './dictationAudio';
 import { createQwenAudioQueue } from './qwenAudioQueue';
+
+const silentFrame = encodePcmBase64(new Uint8Array(dictationSampleRate / 10 * 2));
 
 export function openQuestionTranscription() {
   const pending = createQwenAudioQueue();
@@ -11,9 +13,11 @@ export function openQuestionTranscription() {
   let ready = false;
   let finishing = false;
   let finishSent = false;
+  let trailingSilence = 0;
   let closed = false;
   let sequence = 0;
   let timer: ReturnType<typeof setTimeout>;
+  let pumpTimer: ReturnType<typeof setTimeout> | undefined;
   let resolveResult!: (text: string) => void;
   let rejectResult!: (error: Error) => void;
   const result = new Promise<string>((resolve, reject) => {
@@ -25,6 +29,7 @@ export function openQuestionTranscription() {
     if (closed) return;
     closed = true;
     clearTimeout(timer);
+    clearTimeout(pumpTimer);
     pending.clear();
     const text = [...items.values()].map(({ final }) => final.trim()).filter(Boolean).join(' ');
     items.clear();
@@ -38,9 +43,22 @@ export function openQuestionTranscription() {
   }
 
   function drain() {
-    if (!ready || closed) return;
+    if (!ready || closed || pumpTimer) return;
     try {
-      pending.drain((audio) => send('input_audio_buffer.append', { audio }));
+      const audioFrames = Math.min(4, pending.length);
+      pending.drain((audio) => send('input_audio_buffer.append', { audio }), audioFrames);
+      const silenceFrames = Math.min(4 - audioFrames, trailingSilence);
+      for (let index = 0; index < silenceFrames; index++) {
+        send('input_audio_buffer.append', { audio: silentFrame });
+      }
+      trailingSilence -= silenceFrames;
+      if (pending.length || trailingSilence || audioFrames + silenceFrames === 4) {
+        pumpTimer = setTimeout(() => {
+          pumpTimer = undefined;
+          drain();
+        }, 30);
+        return;
+      }
       if (finishing && !finishSent) {
         finishSent = true;
         send('session.finish');
@@ -131,6 +149,10 @@ export function openQuestionTranscription() {
       drain();
     },
     finish() {
+      if (finishing || closed) return;
+      // A short clip may finish before Qwen has received its first frame.
+      // Give the configured VAD its usual utterance boundary in that case.
+      if (!ready) trailingSilence = 10;
       finishing = true;
       drain();
     },

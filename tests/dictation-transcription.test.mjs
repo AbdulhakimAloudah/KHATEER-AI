@@ -66,7 +66,12 @@ test('confirmation during setup sends every buffered frame before finishing', as
   handle.finish();
   socket.emit({ type: 'session.created' });
   socket.emit({ type: 'session.updated' });
-  assert.deepEqual(events.map(({ type }) => type), ['session.update', 'input_audio_buffer.append', 'session.finish']);
+  for (let attempt = 0; attempt < 20 && events.at(-1).type !== 'session.finish'; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.equal(events.at(-1).type, 'session.finish');
+  assert.equal(events[1].audio, 'short');
+  assert.equal(events.filter(({ type }) => type === 'input_audio_buffer.append').length, 11);
 });
 
 test('cancellation discards buffered audio and ignores late server events', async () => {
