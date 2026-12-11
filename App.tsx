@@ -445,8 +445,19 @@ export default function App() {
     try {
       if (capture.engine === 'phone') {
         capture.waiting = new Promise<boolean>((resolve) => {
-          const timer = setTimeout(() => { phoneStopped.current = null; resolve(false); }, 4000);
-          phoneStopped.current = () => { clearTimeout(timer); phoneStopped.current = null; resolve(true); };
+          const forceStop = setTimeout(() => {
+            // Some recognizers wait indefinitely for a final result after stop().
+            const partial = assistantDraftRef.current;
+            if (partial) persistFinalText(partial.text);
+            ExpoSpeechRecognitionModule.abort();
+          }, 450);
+          const timer = setTimeout(() => { phoneStopped.current = null; resolve(false); }, 3500);
+          phoneStopped.current = () => {
+            clearTimeout(forceStop);
+            clearTimeout(timer);
+            phoneStopped.current = null;
+            resolve(true);
+          };
           ExpoSpeechRecognitionModule.stop();
         });
         const stopped = await capture.waiting;
