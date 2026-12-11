@@ -2,6 +2,10 @@ import { requestRecordingPermissionsAsync, useAudioStream } from 'expo-audio';
 import { useEffect, useRef } from 'react';
 import { AppState } from 'react-native';
 import { ensureSupabaseSession } from './cloud';
+import { createLiveTranslation, type LiveUtterance } from './qwenLiveTranslation';
+
+export type QwenMode = { type: 'asr'; language: 'ar-SA' | 'zh-CN' } |
+  { type: 'translate'; target: 'ar-SA' | 'zh-CN'; onUtterance: (turn: LiveUtterance, final: boolean) => void; newId: () => string; speakerOffset: number };
 
 const sampleRate = 16000;
 const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -48,7 +52,11 @@ type Run = {
   ready: boolean;
   recording: boolean;
   stopping: boolean;
+  translating: boolean;
   rotating: boolean;
+  retried: boolean;
+  lostAudio: boolean;
+  translation?: ReturnType<typeof createLiveTranslation>;
   pending: string[];
   callbacks: SpeechCallbacks;
 };
@@ -71,19 +79,24 @@ export function useQwenSpeech() {
           run.socket.send(audioFrame);
         } else {
           run.pending.push(audioFrame);
-          if (run.pending.length > 100) run.pending.shift();
+          if (run.pending.length > 100) {
+            run.pending.shift();
+            run.lostAudio = true;
+          }
         }
       }
     },
   });
 
-  function end(run: Run, error?: string) {
+  const interruption = 'انقطع اتصال الترجمة. احتُفظ بالنص المستلم وقد تكون بعض العبارات غير مكتملة.';
+  function end(run: Run, error?: string, discard = false) {
     if (active.current !== run) return;
     active.current = null;
     clearTimeout(run.timer);
     if (run.recording) stream.stop();
     run.socket?.close();
-    run.callbacks.onEnd(error);
+    const incomplete = !discard && run.translation?.flush();
+    run.callbacks.onEnd(error ?? (run.translating && (incomplete || run.lostAudio) ? interruption : undefined));
   }
 
   useEffect(() => {
@@ -97,11 +110,13 @@ export function useQwenSpeech() {
     };
   }, [stream]);
 
-  async function start(language: 'ar-SA' | 'zh-CN', callbacks: SpeechCallbacks) {
+  async function start(mode: QwenMode, callbacks: SpeechCallbacks) {
     if (active.current) return;
-    const run: Run = { callbacks, ready: false, recording: false, stopping: false, rotating: false, pending: [] };
+    const run: Run = { callbacks, ready: false, recording: false, stopping: false, rotating: false,
+      translating: mode.type === 'translate', retried: false, lostAudio: false, pending: [] };
     active.current = run;
     const connectionError = 'تعذّر الاتصال بمحرك Qwen. تحقق من الإنترنت أو اختر محرك الهاتف من الإعدادات.';
+    let speakerCount = mode.type === 'translate' ? mode.speakerOffset : 0;
 
     async function connect() {
       try {
@@ -113,7 +128,8 @@ export function useQwenSpeech() {
         const host = process.env.EXPO_PUBLIC_SUPABASE_URL?.replace(/^https:/, 'wss:');
         // React Native supports request headers in its WebSocket constructor.
         const Socket = WebSocket as unknown as new (url: string, protocols: string[], options: { headers: Record<string, string> }) => WebSocket;
-        const socket = new Socket(`${host}/functions/v1/qwen-asr`, [], {
+        const path = mode.type === 'translate' ? 'qwen-livetranslate' : 'qwen-asr';
+        const socket = new Socket(`${host}/functions/v1/${path}`, [], {
           headers: {
             apikey: process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY!,
             Authorization: `Bearer ${session.access_token}`,
@@ -121,14 +137,24 @@ export function useQwenSpeech() {
         });
         run.socket = socket;
         run.timer = setTimeout(() => end(run, connectionError), 15000);
-        socket.onopen = () => socket.send(frame('session.update', {
+        if (mode.type === 'translate') {
+          const speakers = new Map<number, number>();
+          run.translation = createLiveTranslation(mode.onUtterance, (id) => {
+            if (!speakers.has(id)) speakers.set(id, ++speakerCount);
+            return speakers.get(id)!;
+          }, mode.newId);
+        }
+        socket.onopen = () => {
+          if (mode.type === 'translate') return;
+          socket.send(frame('session.update', {
           session: {
             input_audio_format: 'pcm',
             sample_rate: sampleRate,
-            input_audio_transcription: { language: language === 'ar-SA' ? 'ar' : 'zh' },
+            input_audio_transcription: { language: mode.language === 'ar-SA' ? 'ar' : 'zh' },
             turn_detection: { type: 'server_vad', threshold: 0, silence_duration_ms: 450 },
           },
-        }));
+          }));
+        };
         socket.onmessage = async ({ data }) => {
           if (active.current !== run || run.socket !== socket) return;
           try {
@@ -138,11 +164,18 @@ export function useQwenSpeech() {
               return;
             }
             switch (event.type) {
+              case 'session.created':
+                if (mode.type === 'translate') socket.send(frame('khateer.configure', { target: mode.target }));
+                break;
               case 'session.updated':
+                if (run.ready) break;
                 clearTimeout(run.timer);
                 run.ready = true;
                 for (const frame of run.pending.splice(0)) socket.send(frame);
-                if (!run.recording) {
+                if (run.stopping) {
+                  socket.send(frame('session.finish'));
+                  run.timer = setTimeout(() => end(run, interruption), 10000);
+                } else if (!run.recording) {
                   await stream.start();
                   if (active.current !== run) { if (!active.current) stream.stop(); return; }
                   run.recording = true;
@@ -153,26 +186,50 @@ export function useQwenSpeech() {
                 callbacks.onPartial((event.text ?? '') + (event.stash ?? ''));
                 break;
               case 'conversation.item.input_audio_transcription.completed':
-                callbacks.onFinal(event.transcript ?? '');
+                if (run.translation) run.translation.handle(event);
+                else callbacks.onFinal(event.transcript ?? '');
                 break;
               case 'khateer.session.rotate':
                 run.rotating = true;
+                if (run.translating) socket.send(frame('session.finish'));
                 break;
               case 'session.finished':
-                if (!run.rotating || run.stopping) end(run);
+                if (!run.rotating || (run.stopping && !run.pending.length)) end(run);
                 break;
               case 'error':
+                if (mode.type === 'translate' && ['InvalidApiKey', 'AccessDenied'].includes(event.error?.code)) {
+                  end(run, 'رفض Alibaba Cloud مفتاح الخدمة أو صلاحية نموذج LiveTranslate في المنطقة الحالية.');
+                  break;
+                }
+                end(run, connectionError);
+                break;
               case 'conversation.item.input_audio_transcription.failed':
                 end(run, connectionError);
                 break;
+              default:
+                run.translation?.handle(event);
             }
           } catch {
             end(run, connectionError);
           }
         };
-        socket.onerror = () => { if (!run.rotating) end(run, connectionError); };
+        socket.onerror = () => { if (!run.translating && !run.rotating) end(run, connectionError); };
         socket.onclose = ({ code }) => {
           if (active.current !== run || run.socket !== socket) return;
+          clearTimeout(run.timer);
+          if (run.translating) {
+            if (run.translation?.flush()) run.lostAudio = true;
+            if ((run.rotating || code === 1012) && (!run.stopping || run.pending.length)) {
+              run.retried = false;
+              void connect();
+            } else if (run.recording && !run.stopping && !run.retried) {
+              run.ready = false;
+              run.retried = true;
+              run.lostAudio = true;
+              run.timer = setTimeout(() => void connect(), 800);
+            } else end(run, run.recording ? interruption : connectionError);
+            return;
+          }
           if (!run.stopping && (run.rotating || code === 1012)) void connect();
           else end(run, run.stopping ? undefined : connectionError);
         };
@@ -194,16 +251,17 @@ export function useQwenSpeech() {
   function stop() {
     const run = active.current;
     if (!run || run.stopping) return;
-    if (!run.ready || run.socket?.readyState !== WebSocket.OPEN) { end(run); return; }
+    if (!run.translating && (!run.ready || run.socket?.readyState !== WebSocket.OPEN)) { end(run); return; }
     run.stopping = true;
     if (run.recording) {
       stream.stop();
       run.recording = false;
     }
+    if (run.translating && (!run.ready || run.rotating)) return;
     clearTimeout(run.timer);
-    if (!run.rotating) run.socket.send(frame('session.finish'));
-    run.timer = setTimeout(() => end(run), 5000);
+    if (!run.rotating) run.socket?.send(frame('session.finish'));
+    run.timer = setTimeout(() => end(run, run.translating ? interruption : undefined), run.translating ? 10000 : 5000);
   }
 
-  return { start, stop, cancel: () => { if (active.current) end(active.current); } };
+  return { start, stop, cancel: (discard = false) => { if (active.current) end(active.current, undefined, discard); } };
 }

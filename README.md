@@ -32,6 +32,12 @@ Pop-Location
 
 The release APK is generated under `android/app/build/outputs/apk/release/`. Copy it to `dist/KHATEER-AI.apk` for delivery. No local API process is needed after installation. Speech recognition availability and its online/offline behavior depend on the recognizer installed on the phone and its language/network setup. DeepSeek translation and Supabase history require internet access.
 
+### Qwen LiveTranslate 3.8
+
+The settings option for LiveTranslate uses the authenticated `qwen-livetranslate` Edge Function. Deploy that function separately from `qwen-asr` and `assistant`. It validates the caller with Supabase Auth before opening an upstream WebSocket. Set `ALIYUN_QWEN_LIVE_API_KEY` as a Supabase secret if LiveTranslate needs a different key from `ALIYUN_QWEN_ASR_API_KEY`. Optional secrets `ALIYUN_QWEN_LIVE_WORKSPACE` and `ALIYUN_QWEN_LIVE_REGION` must match the key. The default workspace and region are the project's existing Singapore configuration.
+
+Each connection translates to one selected target language. Speaker labels are based on provider IDs within the connection. After a connection rotates or reconnects, new labels avoid assigning a previous speaker's identity without evidence.
+
 ## Development and checks
 
 - `npm run start` starts Expo Metro for development only.
