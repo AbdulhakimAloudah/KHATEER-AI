@@ -43,7 +43,8 @@ function AwakeWhileMounted() {
   return null;
 }
 
-export function RecordingButton({ listening, starting, onMic, onStop }: {
+export function RecordingButton({ listening, starting, onMic, onStop, cloud = false }: {
+  cloud?: boolean;
   listening: boolean; starting: boolean; onMic: () => void; onStop: () => void;
 }) {
   const [foreground, setForeground] = useState(AppState.currentState == null || AppState.currentState === 'active');
@@ -66,7 +67,9 @@ export function RecordingButton({ listening, starting, onMic, onStop }: {
     {foreground && listening && <AwakeWhileMounted />}
     <Pressable accessibilityRole="button" accessibilityLabel={listening ? 'إيقاف الاستماع' : 'بدء الاستماع'}
       accessibilityState={{ busy: starting, disabled: starting }} disabled={starting}
-      onPress={listening ? onStop : onMic} style={[styles.mic, listening && styles.micActive, starting && styles.micStarting]}>
+      onPress={listening ? onStop : onMic}
+      style={({ pressed }) => [styles.mic, listening && styles.micActive,
+        (starting || (cloud && pressed && !listening)) && styles.micStarting]}>
       <ConversationIcon name="mic" color={ink} />
     </Pressable>
     {listening && <View pointerEvents="none" style={styles.recordingDot} />}

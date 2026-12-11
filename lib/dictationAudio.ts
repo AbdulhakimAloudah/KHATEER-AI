@@ -15,8 +15,7 @@ export function encodePcmBase64(bytes: Uint8Array) {
   return encoded;
 }
 
-export function createDictationAudio(onLevel: (level: number) => void) {
-  const frames: string[] = [];
+export function createDictationAudio(onLevel: (level: number) => void, onFrame: (audio: string) => void) {
   const pcm = new DataView(new ArrayBuffer(frameSamples * 2));
   let frameLength = 0;
   let samples = 0;
@@ -27,7 +26,7 @@ export function createDictationAudio(onLevel: (level: number) => void) {
   let inputRate = 0;
 
   function flushFrame() {
-    if (frameLength) frames.push(encodePcmBase64(new Uint8Array(pcm.buffer, 0, frameLength * 2)));
+    if (frameLength) onFrame(encodePcmBase64(new Uint8Array(pcm.buffer, 0, frameLength * 2)));
     frameLength = 0;
   }
 
@@ -65,7 +64,7 @@ export function createDictationAudio(onLevel: (level: number) => void) {
     append,
     finish() {
       flushFrame();
-      return peak > 12 ? frames : [];
+      return peak > 12;
     },
   };
 }

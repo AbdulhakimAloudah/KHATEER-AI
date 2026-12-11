@@ -23,13 +23,18 @@ import { ConversationIcon, ConversationSplit, LatestButton, RecordingButton } fr
 import { conversationFontOffset, fontOptions, readConversationFont, readPinyin, saveConversationFont, savePinyin, type ConversationFont } from './lib/assistantPreferences';
 import { paragraphStarts, type SpeechTiming } from './lib/transcriptParagraphs';
 import { chinesePronunciation, hasHanzi, revealSteps } from './lib/transcriptText';
-import { transcribeQuestion } from './lib/questionTranscription';
+import { openQuestionTranscription } from './lib/questionTranscription';
 import { dictationLimitMs } from './lib/dictationAudio';
 
 type Screen = 'home' | 'assistants' | 'history' | 'live' | 'assistant' | 'text' | 'newSession' | 'settings' | 'savedData' | 'addAssistant';
 type Language = 'ar-SA' | 'zh-CN';
 type DictationState = 'idle' | 'starting' | 'recording' | 'ready' | 'transcribing' | 'failed';
-type DictationCapture = { engine: SpeechEngine | null; waiting?: Promise<boolean>; timer?: ReturnType<typeof setTimeout> };
+type DictationCapture = {
+  engine: SpeechEngine | null;
+  transcription: ReturnType<typeof openQuestionTranscription>;
+  waiting?: Promise<boolean>;
+  timer?: ReturnType<typeof setTimeout>;
+};
 const speechEngines = [
   { value: 'phone', label: 'محرك الهاتف (الافتراضي)' },
   { value: 'qwen', label: 'Alibaba Cloud (Qwen)' },
@@ -97,9 +102,8 @@ export default function App() {
   const dictation = useRef<DictationCapture | null>(null);
   const phoneStopped = useRef<(() => void) | null>(null);
   const resumeToken = useRef<DictationCapture | null>(null);
-  const dictateRequest = useRef<AbortController | null>(null);
-  const recordedDictation = useRef<string[] | null>(null);
-  const retryDictation = useRef<string[] | null>(null);
+  const dictateRequest = useRef<DictationCapture | null>(null);
+  const recordedDictation = useRef<DictationCapture | null>(null);
   const [manualText, setManualText] = useState('');
   const [manualTranslation, setManualTranslation] = useState('');
   const liveManualResult = useRef<{ text: string; target: Language; translation: string } | null>(null);
@@ -368,12 +372,12 @@ export default function App() {
     }
   };
 
-  function releaseDictation(resume: boolean) {
+  function releaseDictation(resume: boolean, discard = false) {
     const capture = dictation.current;
-    if (!capture) return [];
+    if (!capture) return false;
     dictation.current = null;
     clearTimeout(capture.timer);
-    const frames = qwen.finishDictation();
+    const hasAudio = qwen.finishDictation(discard);
     if (resume && capture.engine) {
       resumeToken.current = capture;
       const resumeTranslation = () => {
@@ -387,66 +391,71 @@ export default function App() {
       });
       else resumeTranslation();
     }
-    return frames;
+    return hasAudio;
   }
 
   function cancelDictation(resume = true) {
     if (!resume) resumeToken.current = null;
-    releaseDictation(resume);
-    dictateRequest.current?.abort();
+    const capture = dictation.current;
+    releaseDictation(resume, true);
+    capture?.transcription.cancel();
+    dictateRequest.current?.transcription.cancel();
+    recordedDictation.current?.transcription.cancel();
     dictateRequest.current = null;
     recordedDictation.current = null;
-    retryDictation.current = null;
     setDictationState('idle');
     setDictationError('');
   }
 
-  async function submitDictation(frames: string[]) {
-    if (!frames.length) {
-      setDictationState('idle');
-      setDictationError('لم يلتقط الميكروفون صوتًا واضحًا. حاول مرة أخرى.');
-      return;
-    }
-    const controller = new AbortController();
-    dictateRequest.current = controller;
-    retryDictation.current = frames;
+  async function submitDictation(capture: DictationCapture) {
+    dictateRequest.current = capture;
     setDictationError('');
     setDictationState('transcribing');
     try {
-      const text = await transcribeQuestion(frames, controller.signal);
-      if (dictateRequest.current !== controller) return;
+      capture.transcription.finish();
+      const text = await capture.transcription.result;
+      if (dictateRequest.current !== capture) return;
       setQuestion((previous) => previous.trim() ? `${previous.trim()} ${text}` : text);
-      retryDictation.current = null;
       setDictationState('idle');
     } catch (error) {
-      if (dictateRequest.current !== controller) return;
+      if (dictateRequest.current !== capture) return;
       setDictationState('failed');
       setDictationError(error instanceof Error ? error.message : 'تعذّر تفريغ السؤال الصوتي.');
     } finally {
-      if (dictateRequest.current === controller) dictateRequest.current = null;
+      if (dictateRequest.current === capture) dictateRequest.current = null;
     }
   }
 
   function confirmDictation() {
-    if (dictation.current) {
-      const frames = releaseDictation(true);
-      void submitDictation(frames);
-    } else if (recordedDictation.current) {
-      const frames = recordedDictation.current;
-      recordedDictation.current = null;
-      void submitDictation(frames);
-    } else if (retryDictation.current) {
-      void submitDictation(retryDictation.current);
+    const capture = dictation.current ?? recordedDictation.current;
+    if (!capture) {
+      if (dictationState === 'failed') void startDictation();
+      return;
+    }
+    const hasAudio = !dictation.current || releaseDictation(true);
+    recordedDictation.current = null;
+    if (hasAudio) void submitDictation(capture);
+    else {
+      capture.transcription.cancel();
+      setDictationState('idle');
+      setDictationError('لم يلتقط الميكروفون صوتًا واضحًا. حاول مرة أخرى.');
     }
   }
 
   async function startDictation() {
     if (dictation.current || dictateRequest.current || resumeToken.current || recognitionStarting) return;
     Keyboard.dismiss();
-    const capture: DictationCapture = { engine: activeEngine.current };
+    const capture: DictationCapture = { engine: activeEngine.current, transcription: openQuestionTranscription() };
     dictation.current = capture;
     setDictationState('starting');
     setDictationError('');
+    void capture.transcription.result.catch((error: Error) => {
+      if (dictation.current === capture) releaseDictation(true, true);
+      else if (recordedDictation.current === capture) recordedDictation.current = null;
+      else return;
+      setDictationState('failed');
+      setDictationError(error.message);
+    });
     try {
       if (capture.engine === 'phone') {
         capture.waiting = new Promise<boolean>((resolve) => {
@@ -470,16 +479,23 @@ export default function App() {
         if (!stopped) throw new Error('تعذّر إيقاف التقاط محرك الهاتف مؤقتًا.');
       }
       if (dictation.current !== capture) return;
-      await qwen.startDictation((level) => dictationWave.current?.(level));
+      await qwen.startDictation((level) => dictationWave.current?.(level), capture.transcription.append);
       if (dictation.current !== capture) return;
       setDictationState('recording');
       capture.timer = setTimeout(() => {
-        recordedDictation.current = releaseDictation(true);
-        setDictationState('ready');
+        if (releaseDictation(true)) {
+          recordedDictation.current = capture;
+          setDictationState('ready');
+        } else {
+          capture.transcription.cancel();
+          setDictationState('idle');
+          setDictationError('لم يلتقط الميكروفون صوتًا واضحًا. حاول مرة أخرى.');
+        }
       }, dictationLimitMs);
     } catch (error) {
       if (dictation.current !== capture) return;
-      releaseDictation(true);
+      releaseDictation(true, true);
+      capture.transcription.cancel();
       setDictationState('idle');
       setDictationError(error instanceof Error ? error.message : 'تعذّر تشغيل الإملاء.');
     }
@@ -740,10 +756,10 @@ export default function App() {
       {screen === 'assistants' && <AssistantList assistants={assistants} onChoose={openNewSession} onAdd={() => switchTab('addAssistant')} onTab={switchTab} />}
       {screen === 'history' && <HistoryScreen sessions={sessions} deleting={deleting} onOpen={openSession} onOptions={showSessionOptions} onTab={switchTab} />}
       {screen === 'newSession' && <NewSessionScreen assistants={assistants} assistant={assistantChoice} title={sessionTitle} context={sessionContext} source={sourceLanguage} target={targetLanguage} focus={focus} busy={busy} onBack={() => setScreen('assistants')} onAssistant={setAssistantChoice} onTitle={setSessionTitle} onContext={setSessionContext} onSource={setSourceLanguage} onTarget={setTargetLanguage} onFocus={setFocus} onBegin={beginSession} />}
-      {screen === 'live' && <LiveScreen source={sourceLanguage} target={targetLanguage} segments={segments} draft={assistantDraft} liveDrafts={liveDrafts} times={speechTimes.current} revealId={revealId} showPinyin={showPinyin} listening={listening} starting={recognitionStarting} error={recognitionError} onBack={() => leaveSpeech('home')} onPick={setLanguagePicker} onSwap={() => { setSourceLanguage(targetLanguage); setTargetLanguage(sourceLanguage); }} onMic={() => void startListening()} onStop={stopListening} />}
-      {screen === 'assistant' && <AssistantConversation key={currentSession?.id} session={currentSession} assistant={selectedAssistant} segments={segments} messages={messages} draft={assistantDraft} liveDrafts={liveDrafts} times={speechTimes.current} revealId={revealId} showPinyin={showPinyin} font={conversationFont} question={question} answering={answering} answeringQuestionId={currentSession ? inFlightQuestions.current.get(currentSession.id) : undefined} answerDraft={answerDraft} summaryPending={summaryPending} analysisError={analysisError} listening={listening} starting={recognitionStarting} error={recognitionError} onBack={() => leaveSpeech('history')} onStop={stopListening} onMic={() => void startListening((currentSession?.source_language as Language | undefined) ?? sourceLanguage)} onQuestion={setQuestion} onAsk={askAssistant} dictationState={dictationState} dictationWave={dictationWave} dictationError={dictationError}
+      {screen === 'live' && <LiveScreen source={sourceLanguage} target={targetLanguage} segments={segments} draft={assistantDraft} liveDrafts={liveDrafts} times={speechTimes.current} revealId={revealId} showPinyin={showPinyin} listening={listening} starting={recognitionStarting} cloud={speechEngine !== 'phone'} error={recognitionError} onBack={() => leaveSpeech('home')} onPick={setLanguagePicker} onSwap={() => { setSourceLanguage(targetLanguage); setTargetLanguage(sourceLanguage); }} onMic={() => void startListening()} onStop={stopListening} />}
+      {screen === 'assistant' && <AssistantConversation key={currentSession?.id} session={currentSession} assistant={selectedAssistant} segments={segments} messages={messages} draft={assistantDraft} liveDrafts={liveDrafts} times={speechTimes.current} revealId={revealId} showPinyin={showPinyin} font={conversationFont} question={question} answering={answering} answeringQuestionId={currentSession ? inFlightQuestions.current.get(currentSession.id) : undefined} answerDraft={answerDraft} summaryPending={summaryPending} analysisError={analysisError} listening={listening} starting={recognitionStarting} cloud={speechEngine !== 'phone'} error={recognitionError} onBack={() => leaveSpeech('history')} onStop={stopListening} onMic={() => void startListening((currentSession?.source_language as Language | undefined) ?? sourceLanguage)} onQuestion={setQuestion} onAsk={askAssistant} dictationState={dictationState} dictationWave={dictationWave} dictationError={dictationError}
         onDictationStart={() => void startDictation()} onDictationConfirm={() => confirmDictation()} onDictationCancel={() => cancelDictation()} onRetryQuestion={(message) => { if (currentSession) void answerQuestion(currentSession, message); }} onRetryAnalysis={() => { if (currentSession) { setAnalysisError(''); batches.retry(currentSession.id, selectedAssistant); } }} onSummary={() => void summarize()} onShare={() => void shareSession()} />}
-      {screen === 'text' && <TextTranslationScreen source={sourceLanguage} target={targetLanguage} text={manualText} result={manualTranslation} busy={busy} listening={listening} starting={recognitionStarting} error={recognitionError} onBack={() => leaveSpeech('home')} onSource={setSourceLanguage} onTarget={setTargetLanguage} onSwap={() => { setSourceLanguage(targetLanguage); setTargetLanguage(sourceLanguage); }} onText={setManualText} onTranslate={() => void translateManual()} onMic={() => void startListening(sourceLanguage)} />}
+      {screen === 'text' && <TextTranslationScreen source={sourceLanguage} target={targetLanguage} text={manualText} result={manualTranslation} busy={busy} listening={listening} starting={recognitionStarting} cloud={speechEngine !== 'phone'} error={recognitionError} onBack={() => leaveSpeech('home')} onSource={setSourceLanguage} onTarget={setTargetLanguage} onSwap={() => { setSourceLanguage(targetLanguage); setTargetLanguage(sourceLanguage); }} onText={setManualText} onTranslate={() => void translateManual()} onMic={() => void startListening(sourceLanguage)} />}
       {screen === 'settings' && <SettingsScreen pinyin={showPinyin} onPinyin={(value) => { savePinyin(value); setShowPinyin(value); }} font={conversationFont} onFontChange={(font) => { saveConversationFont(font); setConversationFont(font); }} engine={speechEngine} onEngineChange={(engine) => { localStorage.setItem(speechEngineKey, engine); setSpeechEngine(engine); }} onBack={() => setScreen('home')} onManageData={() => setScreen('savedData')} />}
       {screen === 'savedData' && <SavedDataScreen deleting={deleting === 'all'} onBack={() => setScreen('settings')} onDelete={confirmDeleteAll} />}
       {screen === 'addAssistant' && <AddAssistantScreen name={newName} description={newDescription} duties={newDuties} skills={newSkills} onBack={() => setScreen('assistants')} onName={setNewName} onDescription={setNewDescription} onDuties={setNewDuties} onSkills={setNewSkills} onSave={() => void saveCustomAssistant()} />}
@@ -829,8 +845,8 @@ type TranscriptProps = {
   times: Map<string, SpeechTiming>; showPinyin: boolean; revealId?: string;
 };
 
-function LiveScreen({ source, target, listening, starting, error, onBack, onPick, onSwap, onMic, onStop, ...content }: TranscriptProps & {
-  source: Language; target: Language; listening: boolean; starting: boolean; error: string;
+function LiveScreen({ source, target, listening, starting, cloud, error, onBack, onPick, onSwap, onMic, onStop, ...content }: TranscriptProps & {
+  source: Language; target: Language; listening: boolean; starting: boolean; cloud: boolean; error: string;
   onBack: () => void; onPick: (key: 'source' | 'target') => void; onSwap: () => void; onMic: () => void; onStop: () => void;
 }) {
   const follow = useFollowLatest();
@@ -845,7 +861,7 @@ function LiveScreen({ source, target, listening, starting, error, onBack, onPick
       <TranscriptRows {...content} fontOffset={3} />
     </ScrollView><LatestButton visible={!follow.atLatest} label="العودة إلى أحدث ترجمة" onPress={follow.returnToLatest} /></View>
     {!!error && <Text style={styles.errorText}>{error}</Text>}
-    <RecordingButton listening={listening} starting={starting} onMic={onMic} onStop={onStop} />
+    <RecordingButton listening={listening} starting={starting} cloud={cloud} onMic={onMic} onStop={onStop} />
   </View>;
 }
 
@@ -962,7 +978,7 @@ function DictationWaveform({ sink, starting }: { sink: RefObject<((level: number
 type AssistantConversationProps = TranscriptProps & {
   session: KhateerSession | null; assistant: KhateerAssistant; segments: KhateerSegment[]; messages: KhateerMessage[];
   draft: UtteranceDraft | null; liveDrafts: LiveUtterance[]; font: ConversationFont; question: string; answering: boolean; answeringQuestionId?: string; answerDraft: string; summaryPending: boolean; analysisError: string;
-  listening: boolean; starting: boolean; error: string; onBack: () => void; onMic: () => void; onStop: () => void;
+  listening: boolean; starting: boolean; cloud: boolean; error: string; onBack: () => void; onMic: () => void; onStop: () => void;
   onQuestion: (text: string) => void; onAsk: () => void; onRetryQuestion: (message: KhateerMessage) => void;
   onRetryAnalysis: () => void; onSummary: () => void; onShare: () => void;
   dictationState: DictationState; dictationWave: RefObject<((level: number) => void) | null>; dictationError: string;
@@ -971,7 +987,7 @@ type AssistantConversationProps = TranscriptProps & {
 
 function AssistantConversation({
   session, assistant, segments, messages, draft, liveDrafts, times, revealId, showPinyin, font, question, answering, answeringQuestionId, answerDraft, summaryPending, analysisError,
-  listening, starting, error, onBack, onMic, onStop, onQuestion, onAsk, onRetryQuestion, onRetryAnalysis, onSummary, onShare,
+  listening, starting, cloud, error, onBack, onMic, onStop, onQuestion, onAsk, onRetryQuestion, onRetryAnalysis, onSummary, onShare,
   dictationState, dictationWave, dictationError, onDictationStart, onDictationConfirm, onDictationCancel,
 }: AssistantConversationProps) {
   const transcript = useFollowLatest();
@@ -1103,7 +1119,7 @@ function AssistantConversation({
           <Text numberOfLines={1} style={styles.assistantSecondary}>{assistant.name}</Text>
         </View>
       </View>
-      <ConversationSplit microphone={<RecordingButton listening={listening && !recordingQuestion} starting={starting || recordingQuestion} onMic={onMic} onStop={onStop} />} transcript={<>
+      <ConversationSplit microphone={<RecordingButton listening={listening && !recordingQuestion} starting={starting || recordingQuestion} cloud={cloud} onMic={onMic} onStop={onStop} />} transcript={<>
         <ScrollView {...transcript.scrollProps} style={styles.assistantScroll} keyboardShouldPersistTaps="always" removeClippedSubviews={false}>
           <TranscriptRows segments={segments} draft={draft} liveDrafts={liveDrafts} times={times} revealId={revealId} showPinyin={showPinyin}
             fontOffset={fontOffset} onPosition={onPosition} onCopy={copy} highlight={highlight} highlightOpacity={highlightOpacity} />
@@ -1148,7 +1164,7 @@ function AssistantConversation({
               dictationState === 'ready' ? 'انتهى التسجيل. أكّد التفريغ أو ألغِه.' : dictationError}
           </Text>}
         {dictationState === 'transcribing' ? <ActivityIndicator color={C.amber} style={styles.dictationCancel} /> :
-          <Pressable accessibilityRole="button" accessibilityLabel={dictationState === 'failed' ? 'إعادة التفريغ' : 'تأكيد التسجيل'}
+          <Pressable accessibilityRole="button" accessibilityLabel={dictationState === 'failed' ? 'إعادة تسجيل السؤال' : 'تأكيد التسجيل'}
             disabled={dictationState === 'starting'} onPress={onDictationConfirm}
             style={[styles.sendCircle, dictationState === 'starting' && styles.sendDisabled]}>
             <Text style={styles.dictationConfirmGlyph}>{dictationState === 'failed' ? '↻' : '✓'}</Text>
@@ -1193,8 +1209,8 @@ function AssistantConversation({
     </KeyboardAvoidingView>
   );
 }
-function TextTranslationScreen({ source, target, text, result, busy, listening, starting, error, onBack, onSource, onTarget, onSwap, onText, onTranslate, onMic }: { source: Language; target: Language; text: string; result: string; busy: boolean; listening: boolean; starting: boolean; error: string; onBack: () => void; onSource: (v: Language) => void; onTarget: (v: Language) => void; onSwap: () => void; onText: (v: string) => void; onTranslate: () => void; onMic: () => void }) {
-  return <View style={styles.standalone}><AppHeader title="ترجمة كتابية" onBack={onBack} /><View style={styles.languageRow}><Pressable style={styles.languageButton} onPress={() => onTarget(target === 'ar-SA' ? 'zh-CN' : 'ar-SA')}><Text style={styles.languageLabel}>{languageName(target)}⌄</Text></Pressable><Pressable style={styles.swapButton} onPress={onSwap}><Text style={styles.swapGlyph}>←</Text></Pressable><Pressable style={styles.languageButton} onPress={() => onSource(source === 'ar-SA' ? 'zh-CN' : 'ar-SA')}><Text style={styles.languageLabel}>{languageName(source)}⌄</Text></Pressable></View><View style={styles.textCard}><TextInput value={text} onChangeText={onText} multiline textAlignVertical="top" placeholder="اكتب هنا …" placeholderTextColor={C.pale} style={styles.textInput} /><Pressable onPress={onMic} disabled={starting} style={styles.textMic}><Text style={styles.micSmallGlyph}>{starting ? '…' : listening ? '■' : '♩'}</Text></Pressable></View>{error ? <Text style={styles.errorText}>{error}</Text> : null}{result ? <ScrollView style={styles.textResult}><Text style={styles.liveTranslation}>{result}</Text></ScrollView> : null}<Pressable onPress={onTranslate} disabled={busy || !text.trim()} style={styles.primaryButton}><Text style={styles.primaryText}>{busy ? 'جارٍ الترجمة…' : 'ترجم'}</Text></Pressable></View>;
+function TextTranslationScreen({ source, target, text, result, busy, listening, starting, cloud, error, onBack, onSource, onTarget, onSwap, onText, onTranslate, onMic }: { source: Language; target: Language; text: string; result: string; busy: boolean; listening: boolean; starting: boolean; cloud: boolean; error: string; onBack: () => void; onSource: (v: Language) => void; onTarget: (v: Language) => void; onSwap: () => void; onText: (v: string) => void; onTranslate: () => void; onMic: () => void }) {
+  return <View style={styles.standalone}><AppHeader title="ترجمة كتابية" onBack={onBack} /><View style={styles.languageRow}><Pressable style={styles.languageButton} onPress={() => onTarget(target === 'ar-SA' ? 'zh-CN' : 'ar-SA')}><Text style={styles.languageLabel}>{languageName(target)}⌄</Text></Pressable><Pressable style={styles.swapButton} onPress={onSwap}><Text style={styles.swapGlyph}>←</Text></Pressable><Pressable style={styles.languageButton} onPress={() => onSource(source === 'ar-SA' ? 'zh-CN' : 'ar-SA')}><Text style={styles.languageLabel}>{languageName(source)}⌄</Text></Pressable></View><View style={styles.textCard}><TextInput value={text} onChangeText={onText} multiline textAlignVertical="top" placeholder="اكتب هنا …" placeholderTextColor={C.pale} style={styles.textInput} /><Pressable onPress={onMic} disabled={starting} style={({ pressed }) => [styles.textMic, cloud && pressed && !listening && styles.sendDisabled]}><Text style={styles.micSmallGlyph}>{starting ? '…' : listening ? '■' : '♩'}</Text></Pressable></View>{error ? <Text style={styles.errorText}>{error}</Text> : null}{result ? <ScrollView style={styles.textResult}><Text style={styles.liveTranslation}>{result}</Text></ScrollView> : null}<Pressable onPress={onTranslate} disabled={busy || !text.trim()} style={styles.primaryButton}><Text style={styles.primaryText}>{busy ? 'جارٍ الترجمة…' : 'ترجم'}</Text></Pressable></View>;
 }
 function NewSessionScreen({ assistants, assistant, title, context, source, target, focus, busy, onBack, onAssistant, onTitle, onContext, onSource, onTarget, onFocus, onBegin }: { assistants: KhateerAssistant[]; assistant: KhateerAssistant; title: string; context: string; source: Language; target: Language; focus: string[]; busy: boolean; onBack: () => void; onAssistant: (a: KhateerAssistant) => void; onTitle: (s: string) => void; onContext: (s: string) => void; onSource: (l: Language) => void; onTarget: (l: Language) => void; onFocus: (v: string[]) => void; onBegin: () => void }) {
   const [customFocus, setCustomFocus] = useState<string[]>([]);

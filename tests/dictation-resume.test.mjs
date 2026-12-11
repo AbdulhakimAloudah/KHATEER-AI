@@ -17,13 +17,13 @@ const runtime = ts.transpileModule(
 function fixture(engine, waiting) {
   const calls = [];
   const context = vm.createContext({
-    dictation: { current: { engine, waiting } }, resumeToken: { current: null },
+    dictation: { current: { engine, waiting, transcription: { cancel: () => calls.push('cancel-stream') } } }, resumeToken: { current: null },
     activeEngine: { current: engine === 'phone' ? null : engine }, dictateRequest: { current: null },
-    retryDictation: { current: null }, recordedDictation: { current: null }, sessionRef: { current: { source_language: 'zh-CN' } },
+    recordedDictation: { current: null }, sessionRef: { current: { source_language: 'zh-CN' } },
     languageForDictation: { current: 'ar' },
-    qwen: { finishDictation: () => { calls.push('release'); return ['pcm']; } },
+    qwen: { finishDictation: () => { calls.push('release'); return true; } },
     startListening: () => calls.push('restart-native'),
-    submitDictation: (frames) => calls.push(frames[0]),
+    submitDictation: () => calls.push('finish-stream'),
     setDictationState: () => {}, setDictationError: () => {}, clearTimeout,
   });
   vm.runInContext(runtime, context);
@@ -34,23 +34,23 @@ test('both Qwen engines release the shared audio route before transcribing', () 
   for (const engine of ['qwen', 'qwen-live']) {
     const { context, calls } = fixture(engine);
     context.confirmDictation();
-    assert.deepEqual(calls, ['release', 'pcm']);
+    assert.deepEqual(calls, ['release', 'finish-stream']);
   }
 });
 
-test('phone restarts before sending audio and cancellation sends no request', () => {
+test('phone restarts before sending audio and cancellation closes the stream', () => {
   const confirmed = fixture('phone');
   confirmed.context.confirmDictation();
-  assert.deepEqual(confirmed.calls, ['release', 'restart-native', 'pcm']);
+  assert.deepEqual(confirmed.calls, ['release', 'restart-native', 'finish-stream']);
   const canceled = fixture('phone');
   canceled.context.cancelDictation();
-  assert.deepEqual(canceled.calls, ['release', 'restart-native']);
+  assert.deepEqual(canceled.calls, ['release', 'restart-native', 'cancel-stream']);
 });
 
 test('no engine starts when dictation began while translation was off', () => {
   const { context, calls } = fixture(null);
   context.confirmDictation();
-  assert.deepEqual(calls, ['release', 'pcm']);
+  assert.deepEqual(calls, ['release', 'finish-stream']);
 });
 
 test('leaving while the phone engine stops invalidates the pending restart', async () => {
@@ -60,5 +60,5 @@ test('leaving while the phone engine stops invalidates the pending restart', asy
   context.cancelDictation(false);
   stopped(true);
   await Promise.resolve();
-  assert.deepEqual(calls, ['release']);
+  assert.deepEqual(calls, ['release', 'cancel-stream']);
 });
