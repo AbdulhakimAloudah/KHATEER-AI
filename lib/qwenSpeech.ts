@@ -3,13 +3,12 @@ import { useEffect, useRef } from 'react';
 import { AppState } from 'react-native';
 import { ensureSupabaseSession } from './cloud';
 import { createLiveTranslation, type LiveUtterance } from './qwenLiveTranslation';
-import { dictationLimitMs } from './questionTranscription';
+import { createDictationAudio, encodePcmBase64 } from './dictationAudio';
 
 export type QwenMode = { type: 'asr'; language: 'ar-SA' | 'zh-CN' } |
   { type: 'translate'; target: 'ar-SA' | 'zh-CN'; onUtterance: (turn: LiveUtterance, final: boolean) => void; newId: () => string; speakerOffset: number };
 
 const sampleRate = 16000;
-const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 let eventSequence = 0;
 
 function frame(type: string, payload: object = {}) {
@@ -31,14 +30,7 @@ function encodeAudio(data: ArrayBuffer, rate: number) {
     }
     bytes = new Uint8Array(output.buffer);
   }
-  let encoded = '';
-  for (let i = 0; i < bytes.length; i += 3) {
-    const a = bytes[i], b = bytes[i + 1] ?? 0, c = bytes[i + 2] ?? 0;
-    encoded += alphabet[a >>> 2] + alphabet[((a & 3) << 4) | (b >>> 4)]
-      + (i + 1 < bytes.length ? alphabet[((b & 15) << 2) | (c >>> 6)] : '=')
-      + (i + 2 < bytes.length ? alphabet[c & 63] : '=');
-  }
-  return encoded;
+  return encodePcmBase64(bytes);
 }
 
 type SpeechCallbacks = {
@@ -66,25 +58,20 @@ type Run = {
 
 export function useQwenSpeech() {
   const active = useRef<Run | null>(null);
-  const dictation = useRef<{ frames: string[]; samples: number; standalone: boolean } | null>(null);
+  const dictation = useRef<{ audio: ReturnType<typeof createDictationAudio>; standalone: boolean } | null>(null);
   const { stream } = useAudioStream({
     sampleRate,
     channels: 1,
     encoding: 'int16',
     onBuffer: (buffer) => {
       const run = active.current;
-      const question = dictation.current;
-      if ((!run || run.stopping || run.paused) && !question) return;
+      dictation.current?.audio.append(buffer.data, buffer.sampleRate, buffer.channels);
+      if (!run || run.stopping || run.paused) return;
       // Split large native buffers to stay within the relay's frame limit.
       const frameSize = Math.round(buffer.sampleRate / 10) * 2;
       for (let offset = 0; offset < buffer.data.byteLength; offset += frameSize) {
         const data = buffer.data.slice(offset, offset + frameSize);
         const audio = encodeAudio(data, buffer.sampleRate);
-        if (question && question.samples < sampleRate * dictationLimitMs / 1000) {
-          question.frames.push(audio);
-          question.samples += Math.round(data.byteLength / 2 * sampleRate / buffer.sampleRate);
-        }
-        if (!run || run.stopping || run.paused) continue;
         const audioFrame = frame('input_audio_buffer.append', { audio });
         if (run.ready && !run.rotating && run.socket?.readyState === WebSocket.OPEN) {
           run.socket.send(audioFrame);
@@ -282,10 +269,10 @@ export function useQwenSpeech() {
     run.timer = setTimeout(() => end(run, run.translating ? interruption : undefined), run.translating ? 10000 : 5000);
   }
 
-  async function startDictation() {
+  async function startDictation(onLevel: (level: number) => void) {
     const run = active.current;
     if (run && (!run.recording || run.stopping)) throw new Error('انتظر حتى يستقر اتصال الترجمة ثم أعد المحاولة.');
-    const capture = { frames: [] as string[], samples: 0, standalone: !run };
+    const capture = { audio: createDictationAudio(onLevel), standalone: !run };
     dictation.current = capture;
     if (run) {
       run.paused = true;
@@ -305,7 +292,7 @@ export function useQwenSpeech() {
     dictation.current = null;
     if (active.current?.paused) active.current.paused = false;
     if (capture?.standalone) stream.stop();
-    return capture?.frames ?? [];
+    return capture?.audio.finish() ?? [];
   }
 
   return {

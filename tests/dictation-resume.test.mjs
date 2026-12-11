@@ -19,7 +19,7 @@ function fixture(engine, waiting) {
   const context = vm.createContext({
     dictation: { current: { engine, waiting } }, resumeToken: { current: null },
     activeEngine: { current: engine === 'phone' ? null : engine }, dictateRequest: { current: null },
-    retryDictation: { current: null }, sessionRef: { current: { source_language: 'zh-CN' } },
+    retryDictation: { current: null }, recordedDictation: { current: null }, sessionRef: { current: { source_language: 'zh-CN' } },
     languageForDictation: { current: 'ar' },
     qwen: { finishDictation: () => { calls.push('release'); return ['pcm']; } },
     startListening: () => calls.push('restart-native'),

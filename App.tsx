@@ -2,7 +2,7 @@ import { setStringAsync } from 'expo-clipboard';
 import { StatusBar } from 'expo-status-bar';
 import { Cairo_400Regular, Cairo_600SemiBold, Cairo_700Bold, useFonts } from '@expo-google-fonts/cairo';
 import { ExpoSpeechRecognitionModule, useSpeechRecognitionEvent } from 'expo-speech-recognition';
-import { Children, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Children, type RefObject, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator, Alert, Animated, AppState, Image, Keyboard, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, Switch,
   SafeAreaView, Share, StatusBar as NativeStatusBar, StyleSheet, Text, TextInput, View,
@@ -23,11 +23,12 @@ import { ConversationIcon, ConversationSplit, LatestButton, RecordingButton } fr
 import { conversationFontOffset, fontOptions, readConversationFont, readPinyin, saveConversationFont, savePinyin, type ConversationFont } from './lib/assistantPreferences';
 import { paragraphStarts, type SpeechTiming } from './lib/transcriptParagraphs';
 import { chinesePronunciation, hasHanzi, revealSteps } from './lib/transcriptText';
-import { dictationLimitMs, transcribeQuestion, type DictationLanguage } from './lib/questionTranscription';
+import { transcribeQuestion } from './lib/questionTranscription';
+import { dictationLimitMs } from './lib/dictationAudio';
 
 type Screen = 'home' | 'assistants' | 'history' | 'live' | 'assistant' | 'text' | 'newSession' | 'settings' | 'savedData' | 'addAssistant';
 type Language = 'ar-SA' | 'zh-CN';
-type DictationState = 'idle' | 'starting' | 'recording' | 'transcribing' | 'failed';
+type DictationState = 'idle' | 'starting' | 'recording' | 'ready' | 'transcribing' | 'failed';
 type DictationCapture = { engine: SpeechEngine | null; waiting?: Promise<boolean>; timer?: ReturnType<typeof setTimeout> };
 const speechEngines = [
   { value: 'phone', label: 'محرك الهاتف (الافتراضي)' },
@@ -91,14 +92,14 @@ export default function App() {
   const [backendError, setBackendError] = useState('');
   const [question, setQuestion] = useState('');
   const [dictationState, setDictationState] = useState<DictationState>('idle');
-  const [dictationLanguage, setDictationLanguage] = useState<DictationLanguage>('ar');
-  const languageForDictation = useRef<DictationLanguage>('ar');
+  const dictationWave = useRef<((level: number) => void) | null>(null);
   const [dictationError, setDictationError] = useState('');
   const dictation = useRef<DictationCapture | null>(null);
   const phoneStopped = useRef<(() => void) | null>(null);
   const resumeToken = useRef<DictationCapture | null>(null);
   const dictateRequest = useRef<AbortController | null>(null);
-  const retryDictation = useRef<{ frames: string[]; language: DictationLanguage } | null>(null);
+  const recordedDictation = useRef<string[] | null>(null);
+  const retryDictation = useRef<string[] | null>(null);
   const [manualText, setManualText] = useState('');
   const [manualTranslation, setManualTranslation] = useState('');
   const liveManualResult = useRef<{ text: string; target: Language; translation: string } | null>(null);
@@ -394,24 +395,25 @@ export default function App() {
     releaseDictation(resume);
     dictateRequest.current?.abort();
     dictateRequest.current = null;
+    recordedDictation.current = null;
     retryDictation.current = null;
     setDictationState('idle');
     setDictationError('');
   }
 
-  async function submitDictation(frames: string[], language: DictationLanguage) {
+  async function submitDictation(frames: string[]) {
     if (!frames.length) {
       setDictationState('idle');
-      setDictationError('لم يُسجّل صوت. حاول مرة أخرى.');
+      setDictationError('لم يلتقط الميكروفون صوتًا واضحًا. حاول مرة أخرى.');
       return;
     }
     const controller = new AbortController();
     dictateRequest.current = controller;
-    retryDictation.current = { frames, language };
+    retryDictation.current = frames;
     setDictationError('');
     setDictationState('transcribing');
     try {
-      const text = await transcribeQuestion(frames, language, controller.signal);
+      const text = await transcribeQuestion(frames, controller.signal);
       if (dictateRequest.current !== controller) return;
       setQuestion((previous) => previous.trim() ? `${previous.trim()} ${text}` : text);
       retryDictation.current = null;
@@ -425,13 +427,16 @@ export default function App() {
     }
   }
 
-  function confirmDictation(language = languageForDictation.current) {
+  function confirmDictation() {
     if (dictation.current) {
       const frames = releaseDictation(true);
-      void submitDictation(frames, language);
+      void submitDictation(frames);
+    } else if (recordedDictation.current) {
+      const frames = recordedDictation.current;
+      recordedDictation.current = null;
+      void submitDictation(frames);
     } else if (retryDictation.current) {
-      const requested = retryDictation.current;
-      void submitDictation(requested.frames, requested.language);
+      void submitDictation(retryDictation.current);
     }
   }
 
@@ -465,10 +470,13 @@ export default function App() {
         if (!stopped) throw new Error('تعذّر إيقاف التقاط محرك الهاتف مؤقتًا.');
       }
       if (dictation.current !== capture) return;
-      await qwen.startDictation();
+      await qwen.startDictation((level) => dictationWave.current?.(level));
       if (dictation.current !== capture) return;
       setDictationState('recording');
-      capture.timer = setTimeout(confirmDictation, dictationLimitMs);
+      capture.timer = setTimeout(() => {
+        recordedDictation.current = releaseDictation(true);
+        setDictationState('ready');
+      }, dictationLimitMs);
     } catch (error) {
       if (dictation.current !== capture) return;
       releaseDictation(true);
@@ -733,8 +741,7 @@ export default function App() {
       {screen === 'history' && <HistoryScreen sessions={sessions} deleting={deleting} onOpen={openSession} onOptions={showSessionOptions} onTab={switchTab} />}
       {screen === 'newSession' && <NewSessionScreen assistants={assistants} assistant={assistantChoice} title={sessionTitle} context={sessionContext} source={sourceLanguage} target={targetLanguage} focus={focus} busy={busy} onBack={() => setScreen('assistants')} onAssistant={setAssistantChoice} onTitle={setSessionTitle} onContext={setSessionContext} onSource={setSourceLanguage} onTarget={setTargetLanguage} onFocus={setFocus} onBegin={beginSession} />}
       {screen === 'live' && <LiveScreen source={sourceLanguage} target={targetLanguage} segments={segments} draft={assistantDraft} liveDrafts={liveDrafts} times={speechTimes.current} revealId={revealId} showPinyin={showPinyin} listening={listening} starting={recognitionStarting} error={recognitionError} onBack={() => leaveSpeech('home')} onPick={setLanguagePicker} onSwap={() => { setSourceLanguage(targetLanguage); setTargetLanguage(sourceLanguage); }} onMic={() => void startListening()} onStop={stopListening} />}
-      {screen === 'assistant' && <AssistantConversation key={currentSession?.id} session={currentSession} assistant={selectedAssistant} segments={segments} messages={messages} draft={assistantDraft} liveDrafts={liveDrafts} times={speechTimes.current} revealId={revealId} showPinyin={showPinyin} font={conversationFont} question={question} answering={answering} answeringQuestionId={currentSession ? inFlightQuestions.current.get(currentSession.id) : undefined} answerDraft={answerDraft} summaryPending={summaryPending} analysisError={analysisError} listening={listening} starting={recognitionStarting} error={recognitionError} onBack={() => leaveSpeech('history')} onStop={stopListening} onMic={() => void startListening((currentSession?.source_language as Language | undefined) ?? sourceLanguage)} onQuestion={setQuestion} onAsk={askAssistant} dictationState={dictationState} dictationLanguage={dictationLanguage} dictationError={dictationError}
-        onDictationLanguage={(language) => { languageForDictation.current = language; setDictationLanguage(language); }}
+      {screen === 'assistant' && <AssistantConversation key={currentSession?.id} session={currentSession} assistant={selectedAssistant} segments={segments} messages={messages} draft={assistantDraft} liveDrafts={liveDrafts} times={speechTimes.current} revealId={revealId} showPinyin={showPinyin} font={conversationFont} question={question} answering={answering} answeringQuestionId={currentSession ? inFlightQuestions.current.get(currentSession.id) : undefined} answerDraft={answerDraft} summaryPending={summaryPending} analysisError={analysisError} listening={listening} starting={recognitionStarting} error={recognitionError} onBack={() => leaveSpeech('history')} onStop={stopListening} onMic={() => void startListening((currentSession?.source_language as Language | undefined) ?? sourceLanguage)} onQuestion={setQuestion} onAsk={askAssistant} dictationState={dictationState} dictationWave={dictationWave} dictationError={dictationError}
         onDictationStart={() => void startDictation()} onDictationConfirm={() => confirmDictation()} onDictationCancel={() => cancelDictation()} onRetryQuestion={(message) => { if (currentSession) void answerQuestion(currentSession, message); }} onRetryAnalysis={() => { if (currentSession) { setAnalysisError(''); batches.retry(currentSession.id, selectedAssistant); } }} onSummary={() => void summarize()} onShare={() => void shareSession()} />}
       {screen === 'text' && <TextTranslationScreen source={sourceLanguage} target={targetLanguage} text={manualText} result={manualTranslation} busy={busy} listening={listening} starting={recognitionStarting} error={recognitionError} onBack={() => leaveSpeech('home')} onSource={setSourceLanguage} onTarget={setTargetLanguage} onSwap={() => { setSourceLanguage(targetLanguage); setTargetLanguage(sourceLanguage); }} onText={setManualText} onTranslate={() => void translateManual()} onMic={() => void startListening(sourceLanguage)} />}
       {screen === 'settings' && <SettingsScreen pinyin={showPinyin} onPinyin={(value) => { savePinyin(value); setShowPinyin(value); }} font={conversationFont} onFontChange={(font) => { saveConversationFont(font); setConversationFont(font); }} engine={speechEngine} onEngineChange={(engine) => { localStorage.setItem(speechEngineKey, engine); setSpeechEngine(engine); }} onBack={() => setScreen('home')} onManageData={() => setScreen('savedData')} />}
@@ -939,20 +946,33 @@ const AssistantTurn = memo(function AssistantTurn({ text, chatSize, copy, user, 
   </View>;
 });
 
+const waveformBars = 23;
+function DictationWaveform({ sink, starting }: { sink: RefObject<((level: number) => void) | null>; starting: boolean }) {
+  const [levels, setLevels] = useState<number[]>(() => Array(waveformBars).fill(0));
+  useEffect(() => {
+    sink.current = (level) => setLevels((previous) => [...previous.slice(1), level]);
+    return () => { sink.current = null; };
+  }, [sink]);
+  return starting ? <Text style={styles.dictationStatus}>تهيئة الميكروفون…</Text> :
+    <View style={styles.dictationWave} accessible accessibilityLabel="مستوى صوت التسجيل">
+      {levels.map((level, i) => <View key={i} style={[styles.dictationBar, { height: 3 + 27 * Math.sqrt(level), opacity: 0.4 + 0.6 * level }]} />)}
+    </View>;
+}
+
 type AssistantConversationProps = TranscriptProps & {
   session: KhateerSession | null; assistant: KhateerAssistant; segments: KhateerSegment[]; messages: KhateerMessage[];
   draft: UtteranceDraft | null; liveDrafts: LiveUtterance[]; font: ConversationFont; question: string; answering: boolean; answeringQuestionId?: string; answerDraft: string; summaryPending: boolean; analysisError: string;
   listening: boolean; starting: boolean; error: string; onBack: () => void; onMic: () => void; onStop: () => void;
   onQuestion: (text: string) => void; onAsk: () => void; onRetryQuestion: (message: KhateerMessage) => void;
   onRetryAnalysis: () => void; onSummary: () => void; onShare: () => void;
-  dictationState: DictationState; dictationLanguage: DictationLanguage; dictationError: string;
-  onDictationLanguage: (lang: DictationLanguage) => void; onDictationStart: () => void; onDictationConfirm: () => void; onDictationCancel: () => void;
+  dictationState: DictationState; dictationWave: RefObject<((level: number) => void) | null>; dictationError: string;
+  onDictationStart: () => void; onDictationConfirm: () => void; onDictationCancel: () => void;
 };
 
 function AssistantConversation({
   session, assistant, segments, messages, draft, liveDrafts, times, revealId, showPinyin, font, question, answering, answeringQuestionId, answerDraft, summaryPending, analysisError,
   listening, starting, error, onBack, onMic, onStop, onQuestion, onAsk, onRetryQuestion, onRetryAnalysis, onSummary, onShare,
-  dictationState, dictationLanguage, dictationError, onDictationLanguage, onDictationStart, onDictationConfirm, onDictationCancel,
+  dictationState, dictationWave, dictationError, onDictationStart, onDictationConfirm, onDictationCancel,
 }: AssistantConversationProps) {
   const transcript = useFollowLatest();
   const conversation = useFollowLatest();
@@ -1107,7 +1127,7 @@ function AssistantConversation({
           <Text style={styles.actionChipText}>أهم النقاط السابقة</Text>
         </Pressable>
       </View>
-      {!!dictationError && <Text accessibilityLiveRegion="polite" style={styles.errorText}>{dictationError}</Text>}
+      {dictationState === 'idle' && !!dictationError && <Text accessibilityLiveRegion="polite" style={styles.errorText}>{dictationError}</Text>}
       {dictationState === 'idle' ? <View style={styles.composer}>
         <TextInput value={question} onChangeText={onQuestion} placeholder="اكتب سؤالك…" accessibilityLabel="سؤال المساعد"
           multiline submitBehavior="newline" textAlignVertical="top" placeholderTextColor={C.muted}
@@ -1118,24 +1138,21 @@ function AssistantConversation({
           style={[styles.sendCircle, (hasQuestion ? answering : starting) && styles.sendDisabled]}>
           <ConversationIcon name={hasQuestion ? 'send' : 'mic'} color={C.ink} />
         </Pressable>
-      </View> : <View style={styles.dictationPanel}>
-        <Text accessibilityLiveRegion="polite" style={styles.actionChipText}>
-          {dictationState === 'starting' ? 'تهيئة الميكروفون…' : dictationState === 'recording' ? 'سجّل سؤالك الصوتي' :
-            dictationState === 'transcribing' ? 'جارٍ تحويل السؤال إلى نص…' : 'يمكنك إعادة تفريغ التسجيل'}
-        </Text>
-        {recordingQuestion && <View style={styles.actionRow}>
-          {([{ id: 'ar', label: 'العربية' }, { id: 'zh', label: '中文' }, { id: 'en', label: 'English' }] as const).map(({ id, label }) =>
-            <Pressable key={id} accessibilityRole="radio" accessibilityState={{ checked: id === dictationLanguage }}
-              style={[styles.actionChip, id === dictationLanguage && styles.selectedChoice]} onPress={() => onDictationLanguage(id)}>
-              <Text style={styles.actionChipText}>{label}</Text>
-            </Pressable>)}
-        </View>}
-        <View style={styles.actionRow}>
-          <Pressable accessibilityRole="button" style={styles.actionChip} onPress={onDictationCancel}><Text style={styles.actionChipText}>إلغاء الإملاء</Text></Pressable>
-          {(dictationState === 'recording' || dictationState === 'failed') && <Pressable accessibilityRole="button" style={styles.actionChip} onPress={onDictationConfirm}>
-            <Text style={styles.actionChipText}>{dictationState === 'failed' ? 'إعادة التفريغ' : 'تأكيد التسجيل'}</Text>
+      </View> : <View style={[styles.composer, styles.dictationComposer]}>
+        <Pressable accessibilityRole="button" accessibilityLabel="إلغاء الإملاء" hitSlop={5} style={styles.dictationCancel} onPress={onDictationCancel}>
+          <Text style={styles.dictationCancelGlyph}>×</Text>
+        </Pressable>
+        {recordingQuestion ? <DictationWaveform sink={dictationWave} starting={dictationState === 'starting'} /> :
+          <Text accessibilityLiveRegion="polite" style={styles.dictationStatus}>
+            {dictationState === 'transcribing' ? 'جارٍ تحويل السؤال إلى نص…' :
+              dictationState === 'ready' ? 'انتهى التسجيل. أكّد التفريغ أو ألغِه.' : dictationError}
+          </Text>}
+        {dictationState === 'transcribing' ? <ActivityIndicator color={C.amber} style={styles.dictationCancel} /> :
+          <Pressable accessibilityRole="button" accessibilityLabel={dictationState === 'failed' ? 'إعادة التفريغ' : 'تأكيد التسجيل'}
+            disabled={dictationState === 'starting'} onPress={onDictationConfirm}
+            style={[styles.sendCircle, dictationState === 'starting' && styles.sendDisabled]}>
+            <Text style={styles.dictationConfirmGlyph}>{dictationState === 'failed' ? '↻' : '✓'}</Text>
           </Pressable>}
-        </View>
       </View>}
       {copyFeedback}
       <Modal visible={highlightsOpen || sourceChoices !== null} transparent animationType="fade" onRequestClose={closeOverlay}>
@@ -1364,7 +1381,13 @@ const styles = StyleSheet.create({
   actionChip: { flex: 1, minHeight: 37, borderRadius: 13, backgroundColor: '#454241', alignItems: 'center', justifyContent: 'center', paddingHorizontal: 8 },
   actionChipText: { color: C.pale, fontFamily: 'Cairo_600SemiBold', fontSize: 12, textAlign: 'center' },
   composer: { minHeight: 50, borderRadius: 24, backgroundColor: '#3D3D3D', borderWidth: StyleSheet.hairlineWidth, borderColor: '#65615C', flexDirection: 'row', alignItems: 'flex-end', paddingHorizontal: 6, paddingVertical: 4, marginTop: 7 },
-  dictationPanel: { marginTop: 7, padding: 7, borderRadius: 18, backgroundColor: '#3D3D3D' },
+  dictationComposer: { alignItems: 'center', gap: 8 },
+  dictationCancel: { width: 40, height: 40, justifyContent: 'center', alignItems: 'center' },
+  dictationCancelGlyph: { color: C.pale, fontSize: 27, lineHeight: 31 },
+  dictationConfirmGlyph: { color: C.ink, fontSize: 20, fontWeight: '700' },
+  dictationStatus: { flex: 1, textAlign: 'center', color: C.pale, fontSize: 12, fontFamily: 'Cairo_400Regular' },
+  dictationWave: { flex: 1, minWidth: 0, height: 30, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-evenly' },
+  dictationBar: { width: 3, borderRadius: 2, backgroundColor: C.amber },
   composerInput: { flex: 1, color: C.pale, textAlign: 'right', writingDirection: 'rtl', paddingHorizontal: 11, paddingTop: 6, paddingBottom: 6, fontFamily: 'Cairo_400Regular', fontSize: 14, lineHeight: 22 },
   sendCircle: { width: 40, height: 40, borderRadius: 20, backgroundColor: C.amber, alignItems: 'center', justifyContent: 'center' },
   sendDisabled: { opacity: 0.42 },
