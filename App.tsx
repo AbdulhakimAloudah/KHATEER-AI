@@ -478,10 +478,13 @@ export default function App() {
   }
 
   const stopDictationOnBackground = useRef(cancelDictation);
+  const dictationPhase = useRef(dictationState);
   stopDictationOnBackground.current = cancelDictation;
+  dictationPhase.current = dictationState;
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (state) => {
-      if (state === 'background') stopDictationOnBackground.current(false);
+      // The Android permission prompt can briefly background the activity.
+      if (state === 'background' && dictationPhase.current !== 'starting') stopDictationOnBackground.current(false);
     });
     return () => subscription.remove();
   }, []);

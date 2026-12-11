@@ -1,4 +1,4 @@
-import { requestRecordingPermissionsAsync, useAudioStream } from 'expo-audio';
+import { getRecordingPermissionsAsync, requestRecordingPermissionsAsync, useAudioStream } from 'expo-audio';
 import { useEffect, useRef } from 'react';
 import { AppState } from 'react-native';
 import { ensureSupabaseSession } from './cloud';
@@ -291,7 +291,9 @@ export function useQwenSpeech() {
       run.paused = true;
       return;
     }
-    const permission = await requestRecordingPermissionsAsync();
+    const currentPermission = await getRecordingPermissionsAsync();
+    if (dictation.current !== capture) return;
+    const permission = currentPermission.granted ? currentPermission : await requestRecordingPermissionsAsync();
     if (dictation.current !== capture) return;
     if (!permission.granted) throw new Error('يلزم السماح باستخدام الميكروفون للإملاء.');
     await stream.start();
