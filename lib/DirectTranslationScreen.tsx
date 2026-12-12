@@ -88,6 +88,7 @@ export function DirectTranslationScreen({ initial, engine, owner, newId, canSave
   const localChanges = useRef<{ segments: KhateerSegment[]; messages: KhateerMessage[] }>({ segments: [], messages: [] });
   const initialDirection = useRef(direction);
   const speechRevision = useRef(0);
+  const playing = useRef(false);
   const list = useRef<FlatList<DirectTurn>>(null);
   const atLatest = useRef(true);
   const [showLatest, setShowLatest] = useState(false);
@@ -99,9 +100,11 @@ export function DirectTranslationScreen({ initial, engine, owner, newId, canSave
     if (mounted.current) setError(message);
   }
 
-  function stopPlaying() {
+  async function stopPlaying() {
     speechRevision.current++;
-    return Speech.stop();
+    if (!playing.current) return;
+    playing.current = false;
+    await Speech.stop();
   }
 
   async function play(turn: DirectTurn) {
@@ -110,11 +113,30 @@ export function DirectTranslationScreen({ initial, engine, owner, newId, canSave
       const stopping = stopPlaying();
       const revision = speechRevision.current;
       await stopping;
+      const voices = await Speech.getAvailableVoicesAsync();
       if (!mounted.current || speechRevision.current !== revision || active.current || dictation.current) return;
+      const locale = turn.target.toLowerCase();
+      const language = locale.split('-')[0];
+      const voice = voices.find((item) => item.language.toLowerCase() === locale)
+        ?? voices.find((item) => item.language.toLowerCase().split('-')[0] === language);
+      if (!voice) {
+        showError('تحقق من توفر صوت ' + languageName(turn.target) + ' في إعدادات الهاتف.');
+        return;
+      }
       const limit = Speech.maxSpeechInputLength;
+      playing.current = true;
       for (let offset = 0; offset < turn.translation.length; offset += limit) {
         Speech.speak(turn.translation.slice(offset, offset + limit), {
-          language: turn.target, onError: () => showError('تعذّر تشغيل الصوت. تحقق من توفر صوت اللغة في إعدادات الهاتف.'),
+          language: Platform.OS === 'android' ? language : turn.target,
+          voice: voice.identifier,
+          onDone: () => {
+            if (speechRevision.current === revision && offset + limit >= turn.translation.length) playing.current = false;
+          },
+          onError: () => {
+            if (speechRevision.current !== revision) return;
+            void stopPlaying().catch(() => {});
+            showError('تعذّر تشغيل صوت الترجمة.');
+          },
         });
       }
     } catch { showError('تعذّر تشغيل صوت الترجمة.'); }
