@@ -82,7 +82,7 @@ export function DirectTranslationScreen({ initial, engine, owner, newId, canSave
   const mounted = useRef(true);
   const request = useRef<AbortController | null>(null);
   const failedQuestion = useRef<KhateerMessage | null>(null);
-  const translations = useRef(new Set<string>());
+  const translations = useRef(new Map<string, AbortController>());
   const session = useRef(initial?.session ?? null);
   const sessionExists = useRef(!!initial);
   const localChanges = useRef<{ segments: KhateerSegment[]; messages: KhateerMessage[] }>({ segments: [], messages: [] });
@@ -156,14 +156,16 @@ export function DirectTranslationScreen({ initial, engine, owner, newId, canSave
 
   async function translate(turn: DirectTurn) {
     if (translations.current.has(turn.id)) return;
-    translations.current.add(turn.id);
+    const controller = new AbortController();
+    translations.current.set(turn.id, controller);
     setTurns((items) => items.map((item) => item.id === turn.id ? { ...item, failed: false } : item));
     try {
       const result = await streamInterpretation({
         text: turn.text, transcript: '', context: '', assistant: directProfile,
         sourceLanguage: languageName(turn.source), targetLanguage: languageName(turn.target),
         focus: [], translationOnly: true,
-      }, () => {});
+      }, () => {}, controller.signal);
+      if (controller.signal.aborted) return;
       if (!result.translation.trim()) throw new Error('وصلت ترجمة فارغة.');
       const translated = { ...turn, translation: result.translation, failed: false };
       persist([serializeDirectTurn(translated)]);
@@ -172,7 +174,7 @@ export function DirectTranslationScreen({ initial, engine, owner, newId, canSave
         void play(translated);
       }
     } catch (failure) {
-      showError(errorText(failure));
+      if (!controller.signal.aborted) showError(errorText(failure));
       if (mounted.current) setTurns((items) => items.map((item) => item.id === turn.id ? { ...item, failed: true } : item));
     } finally { translations.current.delete(turn.id); }
   }
@@ -406,6 +408,7 @@ export function DirectTranslationScreen({ initial, engine, owner, newId, canSave
       listener.remove();
       interrupt();
       request.current?.abort();
+      for (const controller of translations.current.values()) controller.abort();
     };
   }, []);
 
