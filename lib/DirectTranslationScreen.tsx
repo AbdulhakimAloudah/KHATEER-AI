@@ -411,10 +411,11 @@ export function DirectTranslationScreen({ initial, engine, owner, newId, canSave
 
   useEffect(() => {
     if (foreground.current) {
-      const animation = Animated.loop(Animated.sequence([
+      const gesture = Animated.sequence([
         Animated.timing(pulse, { toValue: asking ? -4 : -2, duration: asking ? 330 : 2000, useNativeDriver: true, isInteraction: false }),
         Animated.timing(pulse, { toValue: 0, duration: asking ? 330 : 2000, useNativeDriver: true, isInteraction: false }),
-      ]));
+      ]);
+      const animation = asking ? Animated.loop(gesture) : gesture;
       animation.start();
       const activity = AppState.addEventListener('change', (state) => {
         if (state !== 'active') animation.stop();
