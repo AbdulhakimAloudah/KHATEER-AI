@@ -100,8 +100,13 @@ export async function sealBatch(sessionId: string, segmentIds: string[]): Promis
   if (!Number.isInteger(result) || result < 1) throw new Error('تعذّر تثبيت رقم الدفعة.');
   return result;
 }
-export async function createSession(input: Pick<KhateerSession, 'title' | 'context' | 'assistant_id' | 'source_language' | 'target_language' | 'focus'>): Promise<KhateerSession> {
+export async function createSession(input: Pick<KhateerSession, 'title' | 'context' | 'assistant_id' | 'source_language' | 'target_language' | 'focus'>, id?: string): Promise<KhateerSession> {
   const user = await ownerId();
+  if (id) {
+    const result = await supabase.from('khateer_sessions').upsert({ id, owner_id: user, ...input }, { onConflict: 'id', ignoreDuplicates: true });
+    if (result.error) throw new Error(result.error.message);
+    return getSession(id);
+  }
   const result = await supabase.from('khateer_sessions').insert({ owner_id: user, ...input }).select('*').single();
   return check(result) as KhateerSession;
 }

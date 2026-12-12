@@ -25,6 +25,9 @@ import { paragraphStarts, type SpeechTiming } from './lib/transcriptParagraphs';
 import { chinesePronunciation, hasHanzi, revealSteps } from './lib/transcriptText';
 import { openQuestionTranscription } from './lib/questionTranscription';
 import { dictationLimitMs } from './lib/dictationAudio';
+import { DirectTranslationScreen, type DirectConversation } from './lib/DirectTranslationScreen';
+import { directAssistantId } from './lib/directTranslation';
+import { mergeDirectRows, pendingDirectSessions, readDirectPending, syncDirect, waitForDirectSync } from './lib/directPersistence';
 
 type Screen = 'home' | 'assistants' | 'history' | 'live' | 'assistant' | 'text' | 'newSession' | 'settings' | 'savedData' | 'addAssistant';
 type Language = 'ar-SA' | 'zh-CN';
@@ -58,6 +61,8 @@ const formatDate = (value: string) => new Date(value).toLocaleDateString('en-CA'
 export default function App() {
   const [fontsLoaded] = useFonts({ Cairo_400Regular, Cairo_600SemiBold, Cairo_700Bold });
   const [screen, setScreen] = useState<Screen>('home');
+  const [directConversation, setDirectConversation] = useState<DirectConversation | null>(null);
+  const [accountOwner, setAccountOwner] = useState<string>();
   const [speechEngine, setSpeechEngine] = useState<SpeechEngine>(() =>
     speechEngines.find(({ value }) => value === localStorage.getItem(speechEngineKey))?.value ?? 'phone');
   const [conversationFont, setConversationFont] = useState(readConversationFont);
@@ -147,6 +152,7 @@ export default function App() {
         const revision = catalogRevision.current;
         const account = await ensureSupabaseSession();
         const owner = account?.user.id;
+        if (active) setAccountOwner(owner);
         if (owner) {
           try {
             const missing = await confirmedMissingSessions(owner);
@@ -158,10 +164,16 @@ export default function App() {
             // Preserve the journal when the server cannot verify absence.
           }
         }
+        const pending = owner ? pendingDirectSessions(owner) : [];
+        if (pending.length && active) setSessions((items) => mergeDirectRows(items, pending).reverse());
         const [custom, stored] = await Promise.all([listAssistants(), listSessions()]);
         if (active) {
           setAssistants([...builtIns, ...custom]);
-          if (catalogRevision.current === revision) setSessions(stored.filter((item) => !batches.isDiscarded(item.id)));
+          if (catalogRevision.current === revision) {
+            const merged = new Map([...stored, ...pending].map((item) => [item.id, item]));
+            setSessions([...merged.values()].filter((item) => !batches.isDiscarded(item.id))
+              .sort((a, b) => b.updated_at.localeCompare(a.updated_at)));
+          }
         }
       } catch (error) {
         if (active) setBackendError(error instanceof Error ? error.message : 'تعذّر الاتصال بـ Supabase.');
@@ -540,6 +552,25 @@ export default function App() {
     if (sessionUnavailable(session.id)) return;
     setBusy(true);
     try {
+      if (session.assistant_id === directAssistantId) {
+        const pending = readDirectPending(session.id);
+        try { await syncDirect(session.id); } catch { /* open the owned local draft if sync is unavailable */ }
+        const loaded = await Promise.all([getSession(session.id), listSegments(session.id), listMessages(session.id)])
+          .catch((error: unknown) => {
+            if (!pending || pending.session.owner_id !== accountOwner) throw error;
+            return [pending.session, [], []] as const;
+          });
+        if (sessionUnavailable(session.id)) return;
+        const [saved, parts, chat] = loaded;
+        const local = readDirectPending(session.id);
+        setDirectConversation({
+          session: saved,
+          segments: mergeDirectRows([...parts], local?.segments ?? pending?.segments ?? []),
+          messages: mergeDirectRows([...chat], local?.messages ?? pending?.messages ?? []),
+        });
+        setScreen('live');
+        return;
+      }
       const [fresh, remoteParts, remoteChat] = await Promise.all([getSession(session.id), listSegments(session.id), listMessages(session.id)]);
       if (sessionUnavailable(session.id)) return;
       const byId = new Map(remoteParts.map((part) => [part.id, part]));
@@ -660,6 +691,7 @@ export default function App() {
 
     try {
       const active = sessionRef.current;
+      await waitForDirectSync(target === 'all' ? undefined : [target.id]);
       const { owner, ids, count } = await deleteSavedSessions(target, active ? [...sessions, active] : sessions);
       const removed = new Set(ids);
       if (target === 'all') catalogRevision.current++;
@@ -735,14 +767,7 @@ export default function App() {
   };
 
   const switchTab = (next: Screen) => {
-    if (next === 'live') {
-      speechTimes.current.clear();
-      setRevealId(undefined);
-      sessionRef.current = null;
-      setCurrentSession(null);
-      currentSegmentsRef.current = [];
-      setSegments([]);
-    }
+    if (next === 'live') setDirectConversation(null);
     setScreen(next); setBackendError('');
   };
   const selectedAssistant = useMemo(() => currentSession ? getAssistant(currentSession.assistant_id, assistants) : assistantChoice, [currentSession, assistants, assistantChoice]);
@@ -756,7 +781,15 @@ export default function App() {
       {screen === 'assistants' && <AssistantList assistants={assistants} onChoose={openNewSession} onAdd={() => switchTab('addAssistant')} onTab={switchTab} />}
       {screen === 'history' && <HistoryScreen sessions={sessions} deleting={deleting} onOpen={openSession} onOptions={showSessionOptions} onTab={switchTab} />}
       {screen === 'newSession' && <NewSessionScreen assistants={assistants} assistant={assistantChoice} title={sessionTitle} context={sessionContext} source={sourceLanguage} target={targetLanguage} focus={focus} busy={busy} onBack={() => setScreen('assistants')} onAssistant={setAssistantChoice} onTitle={setSessionTitle} onContext={setSessionContext} onSource={setSourceLanguage} onTarget={setTargetLanguage} onFocus={setFocus} onBegin={beginSession} />}
-      {screen === 'live' && <LiveScreen source={sourceLanguage} target={targetLanguage} segments={segments} draft={assistantDraft} liveDrafts={liveDrafts} times={speechTimes.current} revealId={revealId} showPinyin={showPinyin} listening={listening} starting={recognitionStarting} cloud={speechEngine !== 'phone'} error={recognitionError} onBack={() => leaveSpeech('home')} onPick={setLanguagePicker} onSwap={() => { setSourceLanguage(targetLanguage); setTargetLanguage(sourceLanguage); }} onMic={() => void startListening()} onStop={stopListening} />}
+      {screen === 'live' && <DirectTranslationScreen initial={directConversation} engine={speechEngine} owner={accountOwner} newId={uid}
+        canSave={(id) => !sessionUnavailable(id)}
+        onBack={() => setScreen(directConversation ? 'history' : 'home')}
+        onSaved={(saved) => {
+          if (!sessionUnavailable(saved.id)) {
+            catalogRevision.current++;
+            setSessions((items) => [saved, ...items.filter(({ id }) => id !== saved.id)]);
+          }
+        }} />}
       {screen === 'assistant' && <AssistantConversation key={currentSession?.id} session={currentSession} assistant={selectedAssistant} segments={segments} messages={messages} draft={assistantDraft} liveDrafts={liveDrafts} times={speechTimes.current} revealId={revealId} showPinyin={showPinyin} font={conversationFont} question={question} answering={answering} answeringQuestionId={currentSession ? inFlightQuestions.current.get(currentSession.id) : undefined} answerDraft={answerDraft} summaryPending={summaryPending} analysisError={analysisError} listening={listening} starting={recognitionStarting} cloud={speechEngine !== 'phone'} error={recognitionError} onBack={() => leaveSpeech('history')} onStop={stopListening} onMic={() => void startListening((currentSession?.source_language as Language | undefined) ?? sourceLanguage)} onQuestion={setQuestion} onAsk={askAssistant} dictationState={dictationState} dictationWave={dictationWave} dictationError={dictationError}
         onDictationStart={() => void startDictation()} onDictationConfirm={() => confirmDictation()} onDictationCancel={() => cancelDictation()} onRetryQuestion={(message) => { if (currentSession) void answerQuestion(currentSession, message); }} onRetryAnalysis={() => { if (currentSession) { setAnalysisError(''); batches.retry(currentSession.id, selectedAssistant); } }} onSummary={() => void summarize()} onShare={() => void shareSession()} />}
       {screen === 'text' && <TextTranslationScreen source={sourceLanguage} target={targetLanguage} text={manualText} result={manualTranslation} busy={busy} listening={listening} starting={recognitionStarting} cloud={speechEngine !== 'phone'} error={recognitionError} onBack={() => leaveSpeech('home')} onSource={setSourceLanguage} onTarget={setTargetLanguage} onSwap={() => { setSourceLanguage(targetLanguage); setTargetLanguage(sourceLanguage); }} onText={setManualText} onTranslate={() => void translateManual()} onMic={() => void startListening(sourceLanguage)} />}
@@ -818,7 +851,7 @@ function HistoryScreen({ sessions, deleting, onOpen, onOptions, onTab }: {
   onOpen: (session: KhateerSession) => void; onOptions: (session: KhateerSession) => void; onTab: (screen: Screen) => void;
 }) {
   return <ScreenFrame active="history" onTab={onTab} onLive={() => onTab('live')}>
-    <AppHeader title="السجل" subtitle="جلسات الترجمة مع مساعد" />
+    <AppHeader title="السجل" subtitle="الترجمة المباشرة والجلسات الذكية" />
     {sessions.length ? sessions.map((item) => {
       const pending = deleting === 'all' || deleting?.id === item.id;
       return <View key={item.id} style={styles.historyRow}>
@@ -828,10 +861,10 @@ function HistoryScreen({ sessions, deleting, onOpen, onOptions, onTab }: {
         </Pressable>
         <Pressable accessibilityRole="button" disabled={pending} onPress={() => onOpen(item)}
           onLongPress={deleting === null ? () => onOptions(item) : undefined} style={styles.historySession}>
-          <View style={styles.historyAvatar}><Text>{item.assistant_id === 'travel' ? '👩🏻‍💼' : '👨🏻‍💼'}</Text></View>
+          <View style={styles.historyAvatar}><Text>{item.assistant_id === directAssistantId ? 'لُب' : item.assistant_id === 'travel' ? '👩🏻‍💼' : '👨🏻‍💼'}</Text></View>
           <View style={styles.historyDetails}>
             <Text style={styles.historyTitle}>{item.title}</Text>
-            <Text style={styles.historyDate}>{formatDate(item.created_at)}</Text>
+            <Text style={styles.historyDate}>{item.assistant_id === directAssistantId ? 'ترجمة مباشرة · ' : ''}{formatDate(item.created_at)}</Text>
           </View>
         </Pressable>
       </View>;
@@ -845,25 +878,7 @@ type TranscriptProps = {
   times: Map<string, SpeechTiming>; showPinyin: boolean; revealId?: string;
 };
 
-function LiveScreen({ source, target, listening, starting, cloud, error, onBack, onPick, onSwap, onMic, onStop, ...content }: TranscriptProps & {
-  source: Language; target: Language; listening: boolean; starting: boolean; cloud: boolean; error: string;
-  onBack: () => void; onPick: (key: 'source' | 'target') => void; onSwap: () => void; onMic: () => void; onStop: () => void;
-}) {
-  const follow = useFollowLatest();
-  return <View style={styles.standalone}>
-    <AppHeader title="الترجمة المباشرة" onBack={onBack} />
-    <View style={styles.languageRow}>
-      <Pressable style={styles.languageButton} onPress={() => onPick('target')} disabled={listening || starting}><Text style={styles.languageLabel}>{languageName(target)}⌄</Text></Pressable>
-      <Pressable style={styles.swapButton} onPress={onSwap} disabled={listening || starting}><Text style={styles.swapGlyph}>←</Text></Pressable>
-      <Pressable style={styles.languageButton} onPress={() => onPick('source')} disabled={listening || starting}><Text style={styles.languageLabel}>{languageName(source)}⌄</Text></Pressable>
-    </View>
-    <View style={styles.liveCard}><ScrollView {...follow.scrollProps}>
-      <TranscriptRows {...content} fontOffset={3} />
-    </ScrollView><LatestButton visible={!follow.atLatest} label="العودة إلى أحدث ترجمة" onPress={follow.returnToLatest} /></View>
-    {!!error && <Text style={styles.errorText}>{error}</Text>}
-    <RecordingButton listening={listening} starting={starting} cloud={cloud} onMic={onMic} onStop={onStop} />
-  </View>;
-}
+
 
 function TranslationLine({ text, reveal, fontOffset, showPinyin, onCopy }: {
   text: string; reveal: boolean; fontOffset: number; showPinyin: boolean; onCopy?: (text: string) => void;
