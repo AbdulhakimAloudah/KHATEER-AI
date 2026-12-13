@@ -14,6 +14,8 @@ test('restores each direction independently of the original conversation directi
   const segment = serializeDirectTurn(turn);
   assert.deepEqual(restoreDirectTurn(segment, { source: 'ar-SA', target: 'zh-CN' }), { ...turn, failed: false });
   assert.equal(restoreDirectTurn({ ...segment, translation: '' }, turn).failed, true);
+  const automatic = serializeDirectTurn({ ...turn, sourceAutomatic: true });
+  assert.equal(restoreDirectTurn(automatic, turn).sourceAutomatic, true);
 });
 
 function fixture() {

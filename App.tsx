@@ -25,11 +25,11 @@ import { paragraphStarts, type SpeechTiming } from './lib/transcriptParagraphs';
 import { chinesePronunciation, hasHanzi, revealSteps } from './lib/transcriptText';
 import { openQuestionTranscription } from './lib/questionTranscription';
 import { dictationLimitMs } from './lib/dictationAudio';
-import { DirectTranslationScreen, type DirectConversation } from './lib/DirectTranslationScreen';
-import { directAssistantId } from './lib/directTranslation';
+import { DirectTranslationScreen, type DirectConversation, type OpenDirectAssistant } from './lib/DirectTranslationScreen';
+import { directAssistantId, directProfile } from './lib/directTranslation';
 import { mergeDirectRows, pendingDirectSessions, readDirectPending, syncDirect, waitForDirectSync } from './lib/directPersistence';
 
-type Screen = 'home' | 'assistants' | 'history' | 'live' | 'assistant' | 'text' | 'newSession' | 'settings' | 'savedData' | 'addAssistant';
+type Screen = 'home' | 'assistants' | 'history' | 'live' | 'lub' | 'assistant' | 'text' | 'newSession' | 'settings' | 'savedData' | 'addAssistant';
 type Language = 'ar-SA' | 'zh-CN';
 type DictationState = 'idle' | 'starting' | 'recording' | 'ready' | 'transcribing' | 'failed';
 type DictationCapture = {
@@ -62,6 +62,8 @@ export default function App() {
   const [fontsLoaded] = useFonts({ Cairo_400Regular, Cairo_600SemiBold, Cairo_700Bold });
   const [screen, setScreen] = useState<Screen>('home');
   const [directConversation, setDirectConversation] = useState<DirectConversation | null>(null);
+  const lubPage = useRef<OpenDirectAssistant | null>(null);
+  const preparingLubQuestion = useRef(false);
   const [accountOwner, setAccountOwner] = useState<string>();
   const [speechEngine, setSpeechEngine] = useState<SpeechEngine>(() =>
     speechEngines.find(({ value }) => value === localStorage.getItem(speechEngineKey))?.value ?? 'phone');
@@ -623,12 +625,14 @@ export default function App() {
     setAnswerDraft('');
     setAnswering(true);
     try {
+      const direct = session.assistant_id === directAssistantId;
+      if (direct) await syncDirect(session.id);
       await addMessage(session.id, userMessage);
       if (batches.isDiscarded(session.id)) return;
       storePendingQuestions(session.id, pendingQuestions(session.id).filter((message) => message.id !== userMessage.id));
-      await batches.syncOriginals(session.id);
+      if (!direct) await batches.syncOriginals(session.id);
       if (batches.isDiscarded(session.id)) return;
-      const { reply } = await askSavedQuestion(session.id, userMessage.id, getAssistant(session.assistant_id, assistants), (text) => {
+      const { reply } = await askSavedQuestion(session.id, userMessage.id, direct ? directProfile : getAssistant(session.assistant_id, assistants), (text) => {
         if (!batches.isDiscarded(session.id) && sessionRef.current?.id === session.id) setAnswerDraft(text);
       }, batches.signal(session.id));
       if (!batches.isDiscarded(session.id) && sessionRef.current?.id === session.id && !currentMessagesRef.current.some((message) => message.id === reply.id)) {
@@ -641,14 +645,62 @@ export default function App() {
       if (sessionRef.current?.id === session.id) { setAnswering(false); setAnswerDraft(''); }
     }
   };
-  const askAssistant = () => {
-    if (!question.trim() || !currentSession || sessionUnavailable(currentSession.id) || inFlightQuestions.current.has(currentSession.id)) return;
-    const message: KhateerMessage = { id: uid(), role: 'user', content: question.trim(), created_at: new Date().toISOString(), assistant_meta: { version: 1 } };
-    try { storePendingQuestions(currentSession.id, [...pendingQuestions(currentSession.id), message]); }
+  const askAssistant = async () => {
+    const text = question.trim();
+    if (!text || preparingLubQuestion.current) return;
+    let session = currentSession;
+    const page = lubPage.current;
+    if (screen === 'lub' && page) {
+      preparingLubQuestion.current = true;
+      try {
+        session = await page.ensureSession();
+        if (lubPage.current !== page) return;
+        sessionRef.current = session;
+        setCurrentSession(session);
+      } catch (error) {
+        if (lubPage.current === page) Alert.alert('تعذّر مزامنة المحادثة', error instanceof Error ? error.message : 'تحقق من الإنترنت.');
+        return;
+      } finally { preparingLubQuestion.current = false; }
+    }
+    if (!session || sessionUnavailable(session.id) || inFlightQuestions.current.has(session.id)) return;
+    const message: KhateerMessage = { id: uid(), role: 'user', content: text, created_at: new Date().toISOString(), assistant_meta: { version: 1 } };
+    try { storePendingQuestions(session.id, [...pendingQuestions(session.id), message]); }
     catch { Alert.alert('تعذّر حفظ السؤال على الجهاز.'); return; }
     currentMessagesRef.current = [...currentMessagesRef.current, message]; setMessages(currentMessagesRef.current); setQuestion('');
     Keyboard.dismiss();
-    void answerQuestion(currentSession, message);
+    void answerQuestion(session, message);
+  };
+
+  const openLub = (page: OpenDirectAssistant) => {
+    lubPage.current = page;
+    sessionRef.current = page.session;
+    setCurrentSession(page.session);
+    currentSegmentsRef.current = page.segments;
+    setSegments(page.segments);
+    setQuestion('');
+    setAnswerDraft('');
+    setAnalysisError('');
+    setRecognitionError('');
+    const id = page.session?.id;
+    setAnswering(!!id && inFlightQuestions.current.has(id));
+    const initial = directConversation?.session.id === id ? directConversation?.messages ?? [] : [];
+    currentMessagesRef.current = id ? mergeDirectRows(initial, pendingQuestions(id)) : [];
+    setMessages(currentMessagesRef.current);
+    setScreen('lub');
+    if (!id) return;
+    void listMessages(id).then((saved) => {
+      if (lubPage.current !== page) return;
+      currentMessagesRef.current = mergeDirectRows(saved, currentMessagesRef.current);
+      setMessages(currentMessagesRef.current);
+    }).catch(() => {
+      if (lubPage.current === page) setRecognitionError('تعذّر تحميل بعض الرسائل المحفوظة.');
+    });
+  };
+
+  const closeLub = () => {
+    lubPage.current = null;
+    cancelDictation(false);
+    setScreen('live');
   };
   const summarize = async () => {
     if (!currentSession || sessionUnavailable(currentSession.id) || legacySummaryEligible.current !== currentSession.id || inFlightSummaries.current.has(currentSession.id)) return;
@@ -781,7 +833,9 @@ export default function App() {
       {screen === 'assistants' && <AssistantList assistants={assistants} onChoose={openNewSession} onAdd={() => switchTab('addAssistant')} onTab={switchTab} />}
       {screen === 'history' && <HistoryScreen sessions={sessions} deleting={deleting} onOpen={openSession} onOptions={showSessionOptions} onTab={switchTab} />}
       {screen === 'newSession' && <NewSessionScreen assistants={assistants} assistant={assistantChoice} title={sessionTitle} context={sessionContext} source={sourceLanguage} target={targetLanguage} focus={focus} busy={busy} onBack={() => setScreen('assistants')} onAssistant={setAssistantChoice} onTitle={setSessionTitle} onContext={setSessionContext} onSource={setSourceLanguage} onTarget={setTargetLanguage} onFocus={setFocus} onBegin={beginSession} />}
-      {screen === 'live' && <DirectTranslationScreen initial={directConversation} engine={speechEngine} owner={accountOwner} newId={uid}
+      {(screen === 'live' || screen === 'lub') && <View style={screen === 'live' ? { flex: 1 } : { display: 'none' }}>
+      <DirectTranslationScreen initial={directConversation} qwen={qwen} owner={accountOwner} newId={uid}
+        onAssistant={openLub}
         canSave={(id) => !sessionUnavailable(id)}
         onBack={() => setScreen(directConversation ? 'history' : 'home')}
         onSaved={(saved) => {
@@ -789,8 +843,8 @@ export default function App() {
             catalogRevision.current++;
             setSessions((items) => [saved, ...items.filter(({ id }) => id !== saved.id)]);
           }
-        }} />}
-      {screen === 'assistant' && <AssistantConversation key={currentSession?.id} session={currentSession} assistant={selectedAssistant} segments={segments} messages={messages} draft={assistantDraft} liveDrafts={liveDrafts} times={speechTimes.current} revealId={revealId} showPinyin={showPinyin} font={conversationFont} question={question} answering={answering} answeringQuestionId={currentSession ? inFlightQuestions.current.get(currentSession.id) : undefined} answerDraft={answerDraft} summaryPending={summaryPending} analysisError={analysisError} listening={listening} starting={recognitionStarting} cloud={speechEngine !== 'phone'} error={recognitionError} onBack={() => leaveSpeech('history')} onStop={stopListening} onMic={() => void startListening((currentSession?.source_language as Language | undefined) ?? sourceLanguage)} onQuestion={setQuestion} onAsk={askAssistant} dictationState={dictationState} dictationWave={dictationWave} dictationError={dictationError}
+        }} /></View>}
+      {(screen === 'assistant' || screen === 'lub') && <AssistantConversation key={screen === 'lub' ? 'lub' : currentSession?.id} standalone={screen === 'lub'} session={currentSession} assistant={screen === 'lub' ? directProfile : selectedAssistant} segments={segments} messages={messages} draft={assistantDraft} liveDrafts={liveDrafts} times={speechTimes.current} revealId={revealId} showPinyin={showPinyin} font={conversationFont} question={question} answering={answering} answeringQuestionId={currentSession ? inFlightQuestions.current.get(currentSession.id) : undefined} answerDraft={answerDraft} summaryPending={summaryPending} analysisError={analysisError} listening={listening} starting={recognitionStarting} cloud={speechEngine !== 'phone'} error={recognitionError} onBack={screen === 'lub' ? closeLub : () => leaveSpeech('history')} onStop={stopListening} onMic={() => void startListening((currentSession?.source_language as Language | undefined) ?? sourceLanguage)} onQuestion={setQuestion} onAsk={askAssistant} dictationState={dictationState} dictationWave={dictationWave} dictationError={dictationError}
         onDictationStart={() => void startDictation()} onDictationConfirm={() => confirmDictation()} onDictationCancel={() => cancelDictation()} onRetryQuestion={(message) => { if (currentSession) void answerQuestion(currentSession, message); }} onRetryAnalysis={() => { if (currentSession) { setAnalysisError(''); batches.retry(currentSession.id, selectedAssistant); } }} onSummary={() => void summarize()} onShare={() => void shareSession()} />}
       {screen === 'text' && <TextTranslationScreen source={sourceLanguage} target={targetLanguage} text={manualText} result={manualTranslation} busy={busy} listening={listening} starting={recognitionStarting} cloud={speechEngine !== 'phone'} error={recognitionError} onBack={() => leaveSpeech('home')} onSource={setSourceLanguage} onTarget={setTargetLanguage} onSwap={() => { setSourceLanguage(targetLanguage); setTargetLanguage(sourceLanguage); }} onText={setManualText} onTranslate={() => void translateManual()} onMic={() => void startListening(sourceLanguage)} />}
       {screen === 'settings' && <SettingsScreen pinyin={showPinyin} onPinyin={(value) => { savePinyin(value); setShowPinyin(value); }} font={conversationFont} onFontChange={(font) => { saveConversationFont(font); setConversationFont(font); }} engine={speechEngine} onEngineChange={(engine) => { localStorage.setItem(speechEngineKey, engine); setSpeechEngine(engine); }} onBack={() => setScreen('home')} onManageData={() => setScreen('savedData')} />}
@@ -991,6 +1045,7 @@ function DictationWaveform({ sink, starting }: { sink: RefObject<((level: number
 }
 
 type AssistantConversationProps = TranscriptProps & {
+  standalone?: boolean;
   session: KhateerSession | null; assistant: KhateerAssistant; segments: KhateerSegment[]; messages: KhateerMessage[];
   draft: UtteranceDraft | null; liveDrafts: LiveUtterance[]; font: ConversationFont; question: string; answering: boolean; answeringQuestionId?: string; answerDraft: string; summaryPending: boolean; analysisError: string;
   listening: boolean; starting: boolean; cloud: boolean; error: string; onBack: () => void; onMic: () => void; onStop: () => void;
@@ -1001,7 +1056,7 @@ type AssistantConversationProps = TranscriptProps & {
 };
 
 function AssistantConversation({
-  session, assistant, segments, messages, draft, liveDrafts, times, revealId, showPinyin, font, question, answering, answeringQuestionId, answerDraft, summaryPending, analysisError,
+  standalone = false, session, assistant, segments, messages, draft, liveDrafts, times, revealId, showPinyin, font, question, answering, answeringQuestionId, answerDraft, summaryPending, analysisError,
   listening, starting, cloud, error, onBack, onMic, onStop, onQuestion, onAsk, onRetryQuestion, onRetryAnalysis, onSummary, onShare,
   dictationState, dictationWave, dictationError, onDictationStart, onDictationConfirm, onDictationCancel,
 }: AssistantConversationProps) {
@@ -1089,9 +1144,14 @@ function AssistantConversation({
   const openSource = useCallback((source: AssistantSource) => {
     setSourceChoices(null);
     setHighlightsOpen(false);
+    if (standalone) {
+      const segment = sourceSegments.find(({ id }) => id === source.segment_id);
+      if (segment) Alert.alert('المصدر', [segment.source_text, segment.translation].filter(Boolean).join('\n\n'));
+      return;
+    }
     pendingJump.current = source.segment_id;
     finishJump();
-  }, [finishJump]);
+  }, [finishJump, standalone, sourceSegments]);
   const openSources = useCallback((available: AssistantSource[]) => {
     if (available.length > 1) setSourceChoices(available);
     else if (available[0]) openSource(available[0]);
@@ -1122,6 +1182,18 @@ function AssistantConversation({
   const chatRows = pendingAnswer ? [...savedChatRows,
     <AssistantTurn key={answerRowKey(answeringQuestionId)} text={answerDraft} chatSize={chatSize} copy={copy} />,
   ] : savedChatRows;
+  const assistantPane = <>
+    <ScrollView {...conversation.scrollProps} style={styles.assistantScroll} contentContainerStyle={styles.chatScrollContent} keyboardShouldPersistTaps="always">
+      {chatRows}
+      {!!analysisError && <Pressable accessibilityRole="button" style={styles.assistantSourceChip} onPress={onRetryAnalysis}>
+        <Text style={styles.assistantSourceText}>{analysisError} · إعادة المحاولة</Text>
+      </Pressable>}
+      {!chatRows.length && !answering && !analysisError && <Text style={[styles.chatText, chatSize]}>
+        {standalone ? 'اسأل لُب عن محادثة الترجمة.' : 'ستظهر تعليقات المساعد هنا عندما توجد معلومة تستحق التوضيح.'}
+      </Text>}
+    </ScrollView>
+    <LatestButton visible={!conversation.atLatest} label="العودة إلى أحدث الرسائل" onPress={conversation.returnToLatest} />
+  </>;
 
   return (
     <KeyboardAvoidingView style={[styles.standalone, styles.assistantSurface]} behavior={Platform.OS === 'web' ? undefined : 'padding'}>
@@ -1130,34 +1202,24 @@ function AssistantConversation({
           <Text style={styles.backText}>‹</Text>
         </Pressable>
         <View style={styles.assistantHeaderText}>
-          <Text numberOfLines={1} style={styles.assistantTitle}>{session?.title ?? 'ترجمة مع مساعد'}</Text>
+          <Text numberOfLines={1} style={styles.assistantTitle}>{session?.title ?? (standalone ? 'ترجمة مباشرة' : 'ترجمة مع مساعد')}</Text>
           <Text numberOfLines={1} style={styles.assistantSecondary}>{assistant.name}</Text>
         </View>
       </View>
-      <ConversationSplit microphone={<RecordingButton listening={listening && !recordingQuestion} starting={starting || recordingQuestion} cloud={cloud} onMic={onMic} onStop={onStop} />} transcript={<>
+      {standalone ? <View style={{ flex: 1 }}>{assistantPane}</View> : <ConversationSplit microphone={<RecordingButton listening={listening && !recordingQuestion} starting={starting || recordingQuestion} cloud={cloud} onMic={onMic} onStop={onStop} />} transcript={<>
         <ScrollView {...transcript.scrollProps} style={styles.assistantScroll} keyboardShouldPersistTaps="always" removeClippedSubviews={false}>
           <TranscriptRows segments={segments} draft={draft} liveDrafts={liveDrafts} times={times} revealId={revealId} showPinyin={showPinyin}
             fontOffset={fontOffset} onPosition={onPosition} onCopy={copy} highlight={highlight} highlightOpacity={highlightOpacity} />
         </ScrollView>
         <LatestButton visible={!transcript.atLatest} label="العودة إلى أحدث ترجمة" onPress={transcript.returnToLatest} />
-      </>} assistant={<>
-        <ScrollView {...conversation.scrollProps} style={styles.assistantScroll} contentContainerStyle={styles.chatScrollContent} keyboardShouldPersistTaps="always">
-          {chatRows}
-          {!!analysisError && <Pressable accessibilityRole="button" style={styles.assistantSourceChip} onPress={onRetryAnalysis}>
-            <Text style={styles.assistantSourceText}>{analysisError} · إعادة المحاولة</Text>
-          </Pressable>}
-          {!chatRows.length && !answering && !analysisError &&
-            <Text style={[styles.chatText, chatSize]}>ستظهر تعليقات المساعد هنا عندما توجد معلومة تستحق التوضيح.</Text>}
-        </ScrollView>
-        <LatestButton visible={!conversation.atLatest} label="العودة إلى أحدث الرسائل" onPress={conversation.returnToLatest} />
-      </>} />
+      </>} assistant={assistantPane} />}
       {!!error && <Text style={styles.errorText}>{error}</Text>}
-      <View style={styles.actionRow}>
+      {!standalone && <View style={styles.actionRow}>
         <Pressable style={styles.actionChip} onPress={onShare}><Text style={styles.actionChipText}>إرسال للمشاركة</Text></Pressable>
         <Pressable style={styles.actionChip} onPress={() => { setHighlightsOpen(true); onSummary(); }}>
           <Text style={styles.actionChipText}>أهم النقاط السابقة</Text>
         </Pressable>
-      </View>
+      </View>}
       {dictationState === 'idle' && !!dictationError && <Text accessibilityLiveRegion="polite" style={styles.errorText}>{dictationError}</Text>}
       {dictationState === 'idle' ? <View style={styles.composer}>
         <TextInput value={question} onChangeText={onQuestion} placeholder="اكتب سؤالك…" accessibilityLabel="سؤال المساعد"

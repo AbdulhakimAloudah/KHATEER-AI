@@ -7,14 +7,14 @@ const link = (id, original) => ({
   type: 'conversation.item.created', previous_item_id: original, item: { id, role: 'assistant' },
 });
 
-function fixture() {
+function fixture(finalSourceOnlyOnFlush = false) {
   const updates = [];
   const speakers = new Map();
   let sequence = 0;
   const stream = createLiveTranslation((turn, final) => updates.push({ ...turn, final }), (id) => {
     if (!speakers.has(id)) speakers.set(id, speakers.size + 1);
     return speakers.get(id);
-  }, () => String(++sequence));
+  }, () => String(++sequence), finalSourceOnlyOnFlush);
   return { ...stream, updates };
 }
 
@@ -33,6 +33,16 @@ test('streams source and linked translation, preserving row identity and provide
   assert.equal(new Set(updates.map(({ id }) => id)).size, 1);
   assert.equal(updates.at(-1).translation, 'مرحبًا');
   assert.equal(withSpeaker(updates.at(-1)), 'المتحدث 1: 你好');
+});
+
+test('direct translation keeps a final original without promoting an unfinished translation', () => {
+  const { handle, flush, updates } = fixture(true);
+  handle({ type: source + 'delta', item_id: 'partial-source', delta: 'غير مكتمل' });
+  handle({ type: source + 'completed', item_id: 'final-source', transcript: 'مرحبا' });
+  handle(link('zh', 'final-source'));
+  handle({ type: 'response.text.delta', item_id: 'zh', delta: '你' });
+  assert.equal(flush(), true);
+  assert.deepEqual(updates.filter(({ final }) => final).map(({ text, translation }) => [text, translation]), [['مرحبا', '']]);
 });
 
 test('keeps interrupted speech and does not add a speaker without an identifier', () => {

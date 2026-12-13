@@ -7,7 +7,8 @@ import { createDictationAudio, encodePcmBase64 } from './dictationAudio';
 import { createQwenAudioQueue } from './qwenAudioQueue';
 
 export type QwenMode = { type: 'asr'; language: 'ar-SA' | 'zh-CN' } |
-  { type: 'translate'; target: 'ar-SA' | 'zh-CN'; onUtterance: (turn: LiveUtterance, final: boolean) => void; newId: () => string; speakerOffset: number };
+  { type: 'translate'; target: 'ar-SA' | 'zh-CN'; onUtterance: (turn: LiveUtterance, final: boolean) => void; newId: () => string; speakerOffset: number;
+    finalSourceOnlyOnFlush?: boolean };
 
 const sampleRate = 16000;
 let eventSequence = 0;
@@ -171,7 +172,7 @@ export function useQwenSpeech() {
           run.translation = createLiveTranslation(mode.onUtterance, (id) => {
             if (!speakers.has(id)) speakers.set(id, ++speakerCount);
             return speakers.get(id)!;
-          }, mode.newId);
+          }, mode.newId, mode.finalSourceOnlyOnFlush);
         }
         socket.onopen = () => {
           if (mode.type === 'translate') return;
@@ -281,6 +282,10 @@ export function useQwenSpeech() {
   function stop() {
     const run = active.current;
     if (!run || run.stopping) return;
+    if (!run.capturing && !run.recording && !run.socket) {
+      end(run);
+      return;
+    }
     run.stopping = true;
     run.capturing = false;
     if (run.recording) {

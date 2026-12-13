@@ -2,7 +2,7 @@ import type { KhateerAssistant, KhateerSegment } from './repository';
 
 export type LiveLanguage = 'ar-SA' | 'zh-CN';
 export type LiveDirection = { source: LiveLanguage; target: LiveLanguage };
-export type DirectTurn = LiveDirection & { id: string; text: string; translation: string; createdAt: string; failed?: boolean };
+export type DirectTurn = LiveDirection & { id: string; text: string; translation: string; createdAt: string; failed?: boolean; sourceAutomatic?: true };
 export const directAssistantId = 'lub-direct';
 export const directProfile: KhateerAssistant = {
   id: directAssistantId, name: 'لُب', description: 'مساعد الترجمة المباشرة',
@@ -22,20 +22,22 @@ export function saveDirectDirection({ source }: LiveDirection) {
 export function serializeDirectTurn(turn: DirectTurn): KhateerSegment {
   return {
     id: turn.id, source_text: turn.text, translation: turn.translation, created_at: turn.createdAt,
-    explanation: JSON.stringify({ source: turn.source, target: turn.target }),
+    explanation: JSON.stringify({ source: turn.source, target: turn.target, sourceAutomatic: turn.sourceAutomatic }),
   };
 }
 
 export function restoreDirectTurn(segment: KhateerSegment, fallback: LiveDirection): DirectTurn {
   let direction = fallback;
+  let sourceAutomatic: true | undefined;
   try {
-    const { source, target } = JSON.parse(segment.explanation);
+    const { source, target, sourceAutomatic: detected } = JSON.parse(segment.explanation);
     if ((source === 'ar-SA' && target === 'zh-CN') || (source === 'zh-CN' && target === 'ar-SA')) {
       direction = { source, target };
+      if (detected === true) sourceAutomatic = true;
     }
   } catch { /* use the original session direction */ }
   return {
     ...direction, id: segment.id, text: segment.source_text, translation: segment.translation,
-    createdAt: segment.created_at, failed: !segment.translation,
+    createdAt: segment.created_at, failed: !segment.translation, ...(sourceAutomatic ? { sourceAutomatic } : {}),
   };
 }

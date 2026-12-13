@@ -29,7 +29,7 @@ export const withSpeaker = ({ text, speaker }: LiveUtterance) =>
 export const speakerNumber = (text: string) => Number(/^المتحدث (\d+): /u.exec(text)?.[1] ?? 0);
 
 export function createLiveTranslation(onUpdate: (turn: LiveUtterance, final: boolean) => void,
-  identifySpeaker: (providerId: number) => number, newId: () => string) {
+  identifySpeaker: (providerId: number) => number, newId: () => string, finalSourceOnlyOnFlush = false) {
   const turns = new Map<string, Turn>();
   const links = new Map<string, string>();
   const early = new Map<string, Event[]>();
@@ -103,7 +103,9 @@ export function createLiveTranslation(onUpdate: (turn: LiveUtterance, final: boo
     flush() {
       let incomplete = false;
       for (const turn of turns.values()) {
-        if (turn.text.trim()) onUpdate({ ...turn }, true);
+        if (turn.text.trim() && (!finalSourceOnlyOnFlush || turn.sourceFinal)) {
+          onUpdate({ ...turn, translation: finalSourceOnlyOnFlush && !turn.translationFinal ? '' : turn.translation }, true);
+        }
         if (turn.text.trim() || turn.translation.trim()) incomplete = true;
       }
       turns.clear();

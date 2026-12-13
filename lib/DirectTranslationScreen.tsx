@@ -1,454 +1,197 @@
 import { setStringAsync } from 'expo-clipboard';
-import * as Speech from 'expo-speech';
-import { ExpoSpeechRecognitionModule, useSpeechRecognitionEvent } from 'expo-speech-recognition';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  ActivityIndicator, Animated, AppState, FlatList, Image, KeyboardAvoidingView, PanResponder, Platform,
-  Pressable, ScrollView, StyleSheet, Text, TextInput, View, useWindowDimensions,
-} from 'react-native';
+import { ActivityIndicator, Animated, FlatList, Image, PanResponder, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { ConversationIcon, LatestButton } from './assistantControls';
-import { assistantRequest, ensureSupabaseSession, streamInterpretation } from './cloud';
+import { ensureSupabaseSession } from './cloud';
+import { stageDirect, syncDirect } from './directPersistence';
 import {
-  directAssistantId, directProfile, languageName, readDirectDirection, restoreDirectTurn, saveDirectDirection,
+  directAssistantId, languageName, readDirectDirection, restoreDirectTurn, saveDirectDirection,
   serializeDirectTurn, type DirectTurn, type LiveDirection,
 } from './directTranslation';
-import { dictationLimitMs } from './dictationAudio';
-import { openQuestionTranscription } from './questionTranscription';
-import { useQwenSpeech } from './qwenSpeech';
-import { stageDirect, syncDirect } from './directPersistence';
+import type { LiveUtterance } from './qwenLiveTranslation';
+import type { useQwenSpeech } from './qwenSpeech';
+import { updateSession } from './repository';
 import type { KhateerMessage, KhateerSegment, KhateerSession } from './repository';
 
 export type DirectConversation = { session: KhateerSession; segments: KhateerSegment[]; messages: KhateerMessage[] };
+export type OpenDirectAssistant = {
+  session: KhateerSession | null;
+  segments: KhateerSegment[];
+  ensureSession: () => Promise<KhateerSession>;
+};
 type Props = {
   initial: DirectConversation | null;
-  engine: 'phone' | 'qwen' | 'qwen-live';
+  qwen: ReturnType<typeof useQwenSpeech>;
   owner: string | undefined;
   newId: () => string;
   canSave: (id: string) => boolean;
   onSaved: (session: KhateerSession) => void;
+  onAssistant: (input: OpenDirectAssistant) => void;
   onBack: () => void;
 };
-type TurnCapture = {
-  id: string; direction: LiveDirection; finals: string[]; released: boolean;
-  started: boolean; ended?: boolean; engine: 'phone' | 'qwen'; timer?: ReturnType<typeof setTimeout>;
+type Capture = {
+  direction: LiveDirection;
+  stopping: boolean;
+  order: Map<string, string>;
+  afterStop?: () => void;
 };
-type Dictation = { transcription: ReturnType<typeof openQuestionTranscription>; timer?: ReturnType<typeof setTimeout> };
 const gold = '#ffbd59';
 const white = '#faf7f2';
 const dark = '#323232';
-const swap = ({ source, target }: LiveDirection): LiveDirection => ({ source: target, target: source });
 const errorText = (error: unknown) => error instanceof Error ? error.message : 'تعذّر الاتصال. حاول مجددًا.';
 
-const Bubble = memo(function Bubble({ turn, onPlay, onRetry }: {
-  turn: DirectTurn; onPlay: (turn: DirectTurn) => void; onRetry: (turn: DirectTurn) => void;
-}) {
-  return <View style={[styles.turn, turn.source === 'ar-SA' ? styles.rightTurn : styles.leftTurn]}>
-    <Text selectable style={[styles.source, turn.source === 'ar-SA' ? styles.rtl : styles.ltr]}>{turn.text}</Text>
+const Bubble = memo(function Bubble({ turn, draft = false, hint = false }: { turn: DirectTurn; draft?: boolean; hint?: boolean }) {
+  return <View style={[styles.turn, turn.target === 'zh-CN' ? styles.rightTurn : styles.leftTurn]}>
+    <Text selectable={!hint} style={[styles.source, (turn.sourceAutomatic ? /\p{Script=Arabic}/u.test(turn.text) : turn.source === 'ar-SA') ? styles.rtl : styles.ltr]}>{turn.text}</Text>
     {!!turn.translation && <>
       <View style={styles.line} />
-      <Text selectable style={[styles.translation, turn.target === 'ar-SA' ? styles.rtl : styles.ltr]}>{turn.translation}</Text>
-      <View style={styles.actions}>
+      <Text selectable={!hint} style={[styles.translation, turn.target === 'ar-SA' ? styles.rtl : styles.ltr]}>{turn.translation}</Text>
+      {!draft && !hint && <View style={styles.actions}>
         <Pressable accessibilityRole="button" accessibilityLabel="نسخ الترجمة" hitSlop={5}
           onPress={() => void setStringAsync(turn.translation)}><Text style={styles.symbol}>▤</Text></Pressable>
-        <Pressable accessibilityRole="button" accessibilityLabel="سماع الترجمة" hitSlop={5}
-          onPress={() => onPlay(turn)}><Text style={styles.symbol}>◖))</Text></Pressable>
-      </View>
+        <View accessible accessibilityLabel="صوت الترجمة غير متاح" accessibilityState={{ disabled: true }}>
+          <Text style={[styles.symbol, styles.unavailable]}>◖))</Text>
+        </View>
+      </View>}
     </>}
-    {turn.failed && <Pressable onPress={() => onRetry(turn)}><Text style={styles.symbol}>إعادة الترجمة</Text></Pressable>}
   </View>;
 });
 
-export function DirectTranslationScreen({ initial, engine, owner, newId, canSave, onSaved, onBack }: Props) {
-  const qwen = useQwenSpeech();
+const renderTurn = ({ item }: { item: DirectTurn }) => <Bubble turn={item} />;
+const directionOf = (session: KhateerSession): LiveDirection => session.source_language === 'zh-CN'
+  ? { source: 'zh-CN', target: 'ar-SA' } : { source: 'ar-SA', target: 'zh-CN' };
+
+export function DirectTranslationScreen({ initial, qwen, owner, newId, canSave, onSaved, onAssistant, onBack }: Props) {
   const { width } = useWindowDimensions();
-  const [direction, setDirection] = useState(readDirectDirection);
-  const [turns, setTurns] = useState(() => initial?.segments.map((item) => restoreDirectTurn(item, {
-    source: initial.session.source_language === 'zh-CN' ? 'zh-CN' : 'ar-SA',
-    target: initial.session.source_language === 'zh-CN' ? 'ar-SA' : 'zh-CN',
-  })) ?? []);
-  const [chat, setChat] = useState<KhateerMessage[]>(initial?.messages ?? []);
-  const [draft, setDraft] = useState('');
-  const [captureState, setCaptureState] = useState<'idle' | 'starting' | 'recording' | 'finishing'>('idle');
+  const [direction, setDirection] = useState(() => initial ? directionOf(initial.session) : readDirectDirection());
+  const [turns, setTurns] = useState(() => initial?.segments.map((segment) => restoreDirectTurn(segment, directionOf(initial.session))) ?? []);
+  const [drafts, setDrafts] = useState<DirectTurn[]>([]);
+  const [phase, setPhase] = useState<'idle' | 'starting' | 'recording' | 'finishing'>('idle');
   const [error, setError] = useState('');
   const [storageError, setStorageError] = useState(false);
-  const [lubOpen, setLubOpen] = useState(false);
   const [right, setRight] = useState(true);
-  const [question, setQuestion] = useState('');
-  const [dictationState, setDictationState] = useState<'idle' | 'recording' | 'waiting'>('idle');
-  const [asking, setAsking] = useState(false);
-  const active = useRef<TurnCapture | null>(null);
-  const dictation = useRef<Dictation | null>(null);
-  const pendingDictation = useRef<Dictation | null>(null);
+  const [languageMenu, setLanguageMenu] = useState(false);
+  const [showLatest, setShowLatest] = useState(false);
+  const active = useRef<Capture | null>(null);
   const mounted = useRef(true);
-  const request = useRef<AbortController | null>(null);
-  const failedQuestion = useRef<KhateerMessage | null>(null);
-  const translations = useRef(new Map<string, AbortController>());
   const session = useRef(initial?.session ?? null);
-  const sessionExists = useRef(!!initial);
-  const localChanges = useRef<{ segments: KhateerSegment[]; messages: KhateerMessage[] }>({ segments: [], messages: [] });
-  const initialDirection = useRef(direction);
-  const speechRevision = useRef(0);
-  const playing = useRef(false);
+  const confirmed = useRef(!!initial);
+  const localChanges = useRef<KhateerSegment[]>([]);
+  const savedTurns = useRef(turns);
+  const lastTime = useRef(0);
   const list = useRef<FlatList<DirectTurn>>(null);
   const atLatest = useRef(true);
-  const [showLatest, setShowLatest] = useState(false);
   const slide = useRef(new Animated.Value(0)).current;
-  const pulse = useRef(new Animated.Value(0)).current;
-  const foreground = useRef(AppState.currentState === 'active');
 
-  function showError(message: string) {
-    if (mounted.current) setError(message);
-  }
-
-  async function stopPlaying() {
-    speechRevision.current++;
-    if (!playing.current) return;
-    playing.current = false;
-    await Speech.stop();
-  }
-
-  async function play(turn: DirectTurn) {
-    if (!turn.translation || active.current || dictation.current || !mounted.current || !foreground.current) return;
-    try {
-      const stopping = stopPlaying();
-      const revision = speechRevision.current;
-      await stopping;
-      const voices = await Speech.getAvailableVoicesAsync();
-      if (!mounted.current || speechRevision.current !== revision || active.current || dictation.current) return;
-      const locale = turn.target.toLowerCase();
-      const language = locale.split('-')[0];
-      const voice = voices.find((item) => item.language.toLowerCase() === locale)
-        ?? voices.find((item) => item.language.toLowerCase().split('-')[0] === language);
-      if (!voice) {
-        showError('تحقق من توفر صوت ' + languageName(turn.target) + ' في إعدادات الهاتف.');
-        return;
-      }
-      const limit = Speech.maxSpeechInputLength;
-      playing.current = true;
-      for (let offset = 0; offset < turn.translation.length; offset += limit) {
-        Speech.speak(turn.translation.slice(offset, offset + limit), {
-          language: Platform.OS === 'android' ? language : turn.target,
-          voice: voice.identifier,
-          onDone: () => {
-            if (speechRevision.current === revision && offset + limit >= turn.translation.length) playing.current = false;
-          },
-          onError: () => {
-            if (speechRevision.current !== revision) return;
-            void stopPlaying().catch(() => {});
-            showError('تعذّر تشغيل صوت الترجمة.');
-          },
-        });
-      }
-    } catch { showError('تعذّر تشغيل صوت الترجمة.'); }
-  }
-
-  async function sync() {
-    try {
+  async function sync(pair: LiveDirection, createForQuestion = false) {
+    if (!session.current && (localChanges.current.length || createForQuestion)) {
+      const account = owner ?? (await ensureSupabaseSession())?.user.id;
+      if (!account) throw new Error('لم تُستعد جلسة الدخول.');
       const now = new Date().toISOString();
-      if (!session.current) {
-        if (!localChanges.current.segments.length && !localChanges.current.messages.length) return;
-        const account = owner ?? (await ensureSupabaseSession())?.user.id;
-        if (!account) throw new Error('لم تُستعد جلسة الدخول.');
-        const { source, target } = initialDirection.current;
-        session.current ??= {
-          id: newId(), owner_id: account, title: 'ترجمة مباشرة', assistant_id: directAssistantId,
-          context: '', source_language: source, target_language: target, focus: [], summary: '',
-          created_at: now, updated_at: now,
-        };
-      }
-      if (!canSave(session.current.id)) return;
-      const pending = localChanges.current;
-      if (pending.segments.length || pending.messages.length) {
-        const saved = { ...session.current, updated_at: now };
-        stageDirect(saved, !sessionExists.current, pending.segments, pending.messages);
-        localChanges.current = { segments: [], messages: [] };
-        onSaved(saved);
-      }
-      await syncDirect(session.current.id);
-      sessionExists.current = true;
-      if (mounted.current) setStorageError(false);
-    } catch { if (mounted.current) setStorageError(true); }
+      session.current ??= {
+        id: newId(), owner_id: account, title: 'ترجمة مباشرة', assistant_id: directAssistantId,
+        context: '', source_language: pair.source, target_language: pair.target, focus: [], summary: '',
+        created_at: now, updated_at: now,
+      };
+    }
+    const current = session.current;
+    if (!current) return null;
+    if (!canSave(current.id)) throw new Error('المحادثة غير متاحة.');
+    if (localChanges.current.length || (createForQuestion && !confirmed.current)) {
+      const saved = { ...current, updated_at: new Date().toISOString() };
+      stageDirect(saved, !confirmed.current, localChanges.current, []);
+      localChanges.current = [];
+      onSaved(saved);
+    }
+    await syncDirect(current.id);
+    confirmed.current = true;
+    if (mounted.current) setStorageError(false);
+    return current;
   }
 
-  function persist(segments: KhateerSegment[], messages: KhateerMessage[] = []) {
-    localChanges.current.segments.push(...segments);
-    localChanges.current.messages.push(...messages);
-    void sync();
+  function save(pair: LiveDirection) {
+    void sync(pair).catch(() => { if (mounted.current) setStorageError(true); });
   }
 
-  async function translate(turn: DirectTurn) {
-    if (translations.current.has(turn.id)) return;
-    const controller = new AbortController();
-    translations.current.set(turn.id, controller);
-    setTurns((items) => items.map((item) => item.id === turn.id ? { ...item, failed: false } : item));
-    try {
-      const result = await streamInterpretation({
-        text: turn.text, transcript: '', context: '', assistant: directProfile,
-        sourceLanguage: languageName(turn.source), targetLanguage: languageName(turn.target),
-        focus: [], translationOnly: true,
-      }, () => {}, controller.signal);
-      if (controller.signal.aborted) return;
-      if (!result.translation.trim()) throw new Error('وصلت ترجمة فارغة.');
-      const translated = { ...turn, translation: result.translation, failed: false };
-      persist([serializeDirectTurn(translated)]);
-      if (mounted.current) {
-        setTurns((items) => items.map((item) => item.id === turn.id ? translated : item));
-        void play(translated);
-      }
-    } catch (failure) {
-      if (!controller.signal.aborted) showError(errorText(failure));
-      if (mounted.current) setTurns((items) => items.map((item) => item.id === turn.id ? { ...item, failed: true } : item));
-    } finally { translations.current.delete(turn.id); }
+  function onUtterance(capture: Capture, result: LiveUtterance, final: boolean) {
+    if (!mounted.current || active.current !== capture) return;
+    if (!capture.order.has(result.id)) {
+      lastTime.current = Math.max(Date.now(), lastTime.current + 1);
+      capture.order.set(result.id, new Date(lastTime.current).toISOString());
+    }
+    const turn: DirectTurn = {
+      ...capture.direction, id: result.id, text: result.text.trim(),
+      translation: result.translation.trim(), createdAt: capture.order.get(result.id)!, sourceAutomatic: true,
+    };
+    setDrafts((items) => [...items.filter(({ id }) => id !== turn.id), ...(final ? [] : [turn])]
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt)));
+    if (!final || !turn.text || savedTurns.current.some(({ id }) => id === turn.id)) return;
+    savedTurns.current = [...savedTurns.current, turn].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    setTurns(savedTurns.current);
+    localChanges.current.push(serializeDirectTurn(turn));
+    save(capture.direction);
   }
 
-  function complete(capture: TurnCapture, failure?: string) {
+  function finish(capture: Capture, failure?: string) {
     if (active.current !== capture) return;
     active.current = null;
-    clearTimeout(capture.timer);
     if (!mounted.current) return;
-    setCaptureState('idle');
-    setDraft('');
-    if (failure) showError(failure);
-    const text = capture.finals.join(' ').trim();
-    if (!capture.released || !text) return;
-    const turn = { ...capture.direction, id: capture.id, text, translation: '', createdAt: new Date().toISOString() };
-    setTurns((items) => [...items, turn]);
-    if (!session.current) initialDirection.current = capture.direction;
-    persist([serializeDirectTurn(turn)]);
-    void translate(turn);
+    setPhase('idle');
+    setDrafts([]);
+    if (failure) setError(failure.replace(' أو اختر محرك الهاتف من الإعدادات', '').replace(' يمكنك استخدام محرك الهاتف مؤقتًا.', ''));
+    capture.afterStop?.();
   }
 
-  function receiveFinal(capture: TurnCapture, text: string) {
-    if (active.current !== capture || !text.trim()) return;
-    capture.finals.push(text.trim());
-    setDraft(capture.finals.join(' '));
-  }
-
-  function recognitionEnded(take: TurnCapture, failure?: string) {
-    if (active.current !== take) return;
-    if (take.released || !take.started) complete(take, failure);
-    else {
-      take.ended = true;
-      setCaptureState('starting');
-      if (failure) showError(failure);
-    }
-  }
-
-  function release() {
-    const take = active.current;
-    if (!take || take.released) return;
-    take.released = true;
-    if (take.ended) { complete(take); return; }
-    if (!take.started) {
-      if (take.engine === 'qwen') qwen.cancel(true);
-      complete(take);
-      return;
-    }
-    setCaptureState('finishing');
-    if (take.engine === 'qwen') qwen.stop();
-    else ExpoSpeechRecognitionModule.stop();
-    if (active.current !== take) return;
-    take.timer = setTimeout(() => {
-      if (take.engine === 'qwen') qwen.cancel(true);
-      else ExpoSpeechRecognitionModule.abort();
-      complete(take, 'انتهت مهلة انتظار النص النهائي.');
-    }, 16000);
-  }
-
-  async function start() {
-    if (active.current || dictation.current || pendingDictation.current) return;
-    const take: TurnCapture = {
-      id: newId(), direction, finals: [], released: false, started: false, engine: engine === 'phone' ? 'phone' : 'qwen',
-    };
-    active.current = take;
+  function start() {
+    if (active.current) return;
     setError('');
-    setCaptureState('starting');
-    try {
-      await stopPlaying();
-      if (active.current !== take) return;
-      if (take.engine === 'qwen') {
-        await qwen.start({ type: 'asr', language: take.direction.source }, {
-          onStart: () => {
-            if (active.current !== take) return;
-            take.started = true;
-            if (!take.released) setCaptureState('recording');
-          },
-          onPartial: (text) => { if (active.current === take) setDraft([...take.finals, text].join(' ')); },
-          onFinal: (text) => receiveFinal(take, text),
-          onEnd: (failure) => recognitionEnded(take, failure),
-        });
-      } else {
-        const permission = await ExpoSpeechRecognitionModule.requestPermissionsAsync();
-        if (active.current !== take) return;
-        if (!permission.granted) throw new Error('امنح التطبيق إذن استخدام الميكروفون.');
-        take.started = true;
-        ExpoSpeechRecognitionModule.start({
-          lang: take.direction.source, interimResults: true, continuous: true, maxAlternatives: 1, requiresOnDeviceRecognition: false,
-        });
-      }
-    } catch (failure) { complete(take, errorText(failure)); }
-  }
-
-  useSpeechRecognitionEvent('start', () => {
-    if (active.current?.engine === 'phone' && !active.current.released) setCaptureState('recording');
-  });
-  useSpeechRecognitionEvent('result', (event) => {
-    const take = active.current;
-    if (take?.engine !== 'phone') return;
-    const text = event.results[0]?.transcript ?? '';
-    if (event.isFinal) receiveFinal(take, text);
-    else setDraft([...take.finals, text].join(' '));
-  });
-  useSpeechRecognitionEvent('end', () => {
-    const take = active.current;
-    if (take?.engine === 'phone') recognitionEnded(take);
-  });
-  useSpeechRecognitionEvent('error', ({ error: code, message }) => {
-    const take = active.current;
-    if (take?.engine === 'phone' && code !== 'aborted') recognitionEnded(take, message || 'تعذّر التعرف على الكلام.');
-  });
-
-  function cancelDictation() {
-    const current = dictation.current;
-    const pending = pendingDictation.current;
-    dictation.current = pendingDictation.current = null;
-    clearTimeout(current?.timer);
-    qwen.finishDictation(true);
-    current?.transcription.cancel();
-    pending?.transcription.cancel();
-    if (mounted.current) setDictationState('idle');
-  }
-
-  function confirmDictation() {
-    const take = dictation.current;
-    if (!take) return;
-    dictation.current = null;
-    clearTimeout(take.timer);
-    const audible = qwen.finishDictation();
-    if (!audible) {
-      take.transcription.cancel();
-      setDictationState('idle');
-      showError('لم يُلتقط كلام واضح.');
-      return;
-    }
-    pendingDictation.current = take;
-    setDictationState('waiting');
-    take.transcription.finish();
-  }
-
-  async function startDictation() {
-    if (active.current || dictation.current || pendingDictation.current) return;
-    const take = { transcription: openQuestionTranscription(), timer: undefined } as Dictation;
-    dictation.current = take;
-    setError('');
-    setDictationState('recording');
-    void take.transcription.result.then((text) => {
-      if (pendingDictation.current !== take) return;
-      pendingDictation.current = null;
-      setQuestion((previous) => previous.trim() ? previous.trim() + ' ' + text : text);
-      setDictationState('idle');
-    }, (failure) => {
-      if (dictation.current !== take && pendingDictation.current !== take) return;
-      cancelDictation();
-      showError(errorText(failure));
+    setLanguageMenu(false);
+    setPhase('starting');
+    const capture: Capture = { direction, stopping: false, order: new Map() };
+    active.current = capture;
+    void qwen.start({
+      type: 'translate', target: direction.target, speakerOffset: 0, newId, finalSourceOnlyOnFlush: true,
+      onUtterance: (turn, final) => onUtterance(capture, turn, final),
+    }, {
+      onStart: () => { if (active.current === capture && !capture.stopping) setPhase('recording'); },
+      onPartial: () => {}, onFinal: () => {}, onEnd: (failure) => finish(capture, failure),
     });
-    try {
-      await stopPlaying();
-      if (dictation.current !== take) return;
-      await qwen.startDictation(() => {}, take.transcription.append);
-      if (dictation.current === take) take.timer = setTimeout(confirmDictation, dictationLimitMs);
-    } catch (failure) {
-      if (dictation.current !== take) return;
-      cancelDictation();
-      showError(errorText(failure));
-    }
   }
 
-  async function ask() {
-    const text = question.trim();
-    if (!text || request.current || dictation.current || pendingDictation.current) return;
-    const controller = new AbortController();
-    request.current = controller;
-    const previous = failedQuestion.current;
-    const sent: KhateerMessage = previous?.content === text ? previous : {
-      id: newId(), content: text, role: 'user', created_at: new Date().toISOString(),
-    };
-    const history = [...chat.filter(({ id }) => id !== sent.id), sent];
-    if (sent !== previous) {
-      setChat(history);
-      persist([], [sent]);
-    }
-    failedQuestion.current = sent;
-    setAsking(true);
-    setError('');
-    try {
-      const transcript = turns.map((turn) => [
-        languageName(turn.source) + ' → ' + languageName(turn.target), turn.text, turn.translation,
-      ].join('\n')).join('\n\n').slice(-20000);
-      const answer = await assistantRequest({
-        mode: 'question', question: text, transcript: transcript || 'المحادثة الحالية فارغة.',
-        assistant: directProfile, history,
-      }, controller.signal);
-      if (controller.signal.aborted) return;
-      const reply: KhateerMessage = {
-        id: newId(), content: answer, role: 'assistant', created_at: new Date().toISOString(),
-        assistant_meta: { reply_to: sent.id },
-      };
-      failedQuestion.current = null;
-      setChat((items) => [...items, reply]);
-      setQuestion('');
-      persist([], [reply]);
-    } catch (failure) { if (!controller.signal.aborted) showError(errorText(failure)); }
-    finally {
-      if (request.current === controller) request.current = null;
-      if (mounted.current) setAsking(false);
-    }
+  function stop(afterStop?: () => void) {
+    const capture = active.current;
+    if (!capture) { afterStop?.(); return; }
+    if (afterStop) capture.afterStop = afterStop;
+    if (capture.stopping) return;
+    capture.stopping = true;
+    setPhase('finishing');
+    qwen.stop();
   }
 
-  function interrupt() {
-    const take = active.current;
-    active.current = null;
-    clearTimeout(take?.timer);
-    if (take?.engine === 'phone') ExpoSpeechRecognitionModule.abort();
-    qwen.cancel(true);
-    cancelDictation();
-    void stopPlaying().catch(() => {});
-    if (mounted.current) {
-      setCaptureState('idle');
-      setDraft('');
-    }
+  function openAssistant() {
+    stop(() => onAssistant({
+      session: session.current,
+      segments: savedTurns.current.map(serializeDirectTurn),
+      ensureSession: async () => {
+        const current = await sync(direction, true);
+        if (!current) throw new Error('تعذّر حفظ محادثة الترجمة.');
+        const directions = savedTurns.current.slice(-24).map((turn) =>
+          `${turn.id} ${turn.sourceAutomatic ? 'لغة كلام تلقائية' : languageName(turn.source)} ← ${languageName(turn.target)}`);
+        if (directions.length) await updateSession(current.id, {
+          context: ['اتجاهات الترجمة للرسائل الأحدث بحسب المعرّف. اسم اللغة الأخير هو لغة الترجمة المطلوبة.', ...directions].join('\n'),
+        });
+        return current;
+      },
+    }));
   }
 
   useEffect(() => {
     mounted.current = true;
-    const listener = AppState.addEventListener('change', (state) => {
-      foreground.current = state === 'active';
-      if (state === 'background') interrupt();
-    });
     return () => {
       mounted.current = false;
-      listener.remove();
-      interrupt();
-      request.current?.abort();
-      for (const controller of translations.current.values()) controller.abort();
+      if (active.current) qwen.cancel();
     };
   }, []);
-
-  useEffect(() => {
-    if (foreground.current) {
-      const gesture = Animated.sequence([
-        Animated.timing(pulse, { toValue: asking ? -4 : -2, duration: asking ? 330 : 2000, useNativeDriver: true, isInteraction: false }),
-        Animated.timing(pulse, { toValue: 0, duration: asking ? 330 : 2000, useNativeDriver: true, isInteraction: false }),
-      ]);
-      const animation = asking ? Animated.loop(gesture) : gesture;
-      animation.start();
-      const activity = AppState.addEventListener('change', (state) => {
-        if (state !== 'active') animation.stop();
-        else animation.start();
-      });
-      return () => { animation.stop(); activity.remove(); pulse.setValue(0); };
-    }
-  }, [asking, pulse]);
 
   const pan = useMemo(() => PanResponder.create({
     onMoveShouldSetPanResponder: (_event, { dx, dy }) => Math.abs(dx) > 8 && Math.abs(dx) > Math.abs(dy),
@@ -460,128 +203,101 @@ export function DirectTranslationScreen({ initial, engine, owner, newId, canSave
     onPanResponderTerminate: () => slide.setValue(0),
   }), [right, slide, width]);
 
-  function changeDirection() {
+  function selectTarget(target: LiveDirection['target']) {
     if (active.current) return;
-    const pair = swap(direction);
+    const pair: LiveDirection = { source: target === 'zh-CN' ? 'ar-SA' : 'zh-CN', target };
     setDirection(pair);
     saveDirectDirection(pair);
+    setLanguageMenu(false);
   }
 
-  const [languageMenu, setLanguageMenu] = useState<'source' | 'target' | null>(null);
-  const rowActions = useRef({ play, translate });
-  rowActions.current = { play, translate };
-  const playRow = useCallback((turn: DirectTurn) => { void rowActions.current.play(turn); }, []);
-  const retryRow = useCallback((turn: DirectTurn) => { void rowActions.current.translate(turn); }, []);
-  const renderTurn = useCallback(({ item }: { item: DirectTurn }) => (
-    <Bubble turn={item} onPlay={playRow} onRetry={retryRow} />
-  ), [playRow, retryRow]);
-  const latestReply = [...chat].reverse().find(({ role }) => role === 'assistant');
-  const moveToLatest = () => list.current?.scrollToEnd({ animated: false });
-  const captureBusy = captureState !== 'idle';
-  const activeDraft = active.current;
-  return <KeyboardAvoidingView style={styles.screen} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+  const moveToLatest = useCallback(() => list.current?.scrollToEnd({ animated: false }), []);
+  const busy = phase !== 'idle';
+  const hint: DirectTurn = {
+    id: 'hint', createdAt: '', source: 'ar-SA', target: 'zh-CN',
+    text: 'اضغط على الزر في الأسفل لبدء الترجمة', translation: '点击下方按钮开始翻译',
+  };
+  return <View style={styles.screen}>
     <View style={styles.header}>
-      <Pressable accessibilityRole="button" accessibilityLabel="رجوع" style={styles.back} onPress={onBack}><Text style={styles.headerText}>‹</Text></Pressable>
-      <View style={styles.languages}>
-        <Pressable disabled={captureBusy} onPress={() => setLanguageMenu('target')}><Text style={styles.headerText}>{languageName(direction.target)} ⌄</Text></Pressable>
-        <Pressable accessibilityLabel="تبديل اتجاه الترجمة" disabled={captureBusy} onPress={changeDirection}><Text style={styles.headerText}>←</Text></Pressable>
-        <Pressable disabled={captureBusy} onPress={() => setLanguageMenu('source')}><Text style={styles.headerText}>{languageName(direction.source)} ⌄</Text></Pressable>
+      <Pressable accessibilityRole="button" accessibilityLabel="رجوع" style={styles.back}
+        onPress={() => stop(onBack)}><Text style={styles.backText}>‹</Text></Pressable>
+    </View>
+    <View style={styles.languages}>
+      <Pressable accessibilityRole="button" accessibilityLabel={'لغة الترجمة ' + languageName(direction.target)}
+        disabled={busy} onPress={() => setLanguageMenu(!languageMenu)}>
+        <Text style={styles.headerText}>{languageName(direction.target)} ⌄</Text>
+      </Pressable>
+      <Pressable accessibilityRole="button" accessibilityLabel="تبديل اتجاه الترجمة" disabled={busy}
+        onPress={() => selectTarget(direction.source)}><Text style={styles.arrow}>←</Text></Pressable>
+      <View accessible accessibilityLabel="لغة الكلام تلقائية">
+        <Text style={styles.headerText}>تلقائي</Text>
       </View>
     </View>
     {languageMenu && <View style={styles.languageMenu}>{(['ar-SA', 'zh-CN'] as const).map((locale) =>
-      <Pressable key={locale} style={styles.control} onPress={() => {
-        if (locale !== direction[languageMenu]) changeDirection();
-        setLanguageMenu(null);
-      }}><Text style={styles.headerText}>{languageName(locale)}</Text></Pressable>)}</View>}
-    <FlatList ref={list} data={turns} renderItem={renderTurn}
-      keyExtractor={({ id }) => id} keyboardShouldPersistTaps="handled" contentContainerStyle={styles.list}
+      <Pressable key={locale} style={styles.control} onPress={() => selectTarget(locale)}>
+        <Text style={styles.headerText}>{languageName(locale)}</Text>
+      </Pressable>)}</View>}
+    <FlatList ref={list} data={turns} renderItem={renderTurn} keyExtractor={({ id }) => id}
+      contentContainerStyle={styles.list} maintainVisibleContentPosition={showLatest ? { minIndexForVisible: 0 } : undefined}
       onScroll={({ nativeEvent: event }) => {
         const latest = event.contentSize.height - event.layoutMeasurement.height - event.contentOffset.y < 56;
         atLatest.current = latest;
         setShowLatest(!latest);
       }} scrollEventThrottle={50}
       onContentSizeChange={() => { if (atLatest.current) moveToLatest(); }}
-      ListFooterComponent={draft && activeDraft ? <Bubble turn={{
-        ...activeDraft.direction, id: activeDraft.id, text: draft, translation: '', createdAt: '',
-      }} onPlay={play} onRetry={translate} /> : undefined} />
+      ListEmptyComponent={!drafts.length && !busy ? <Bubble turn={hint} hint /> : undefined}
+      ListFooterComponent={drafts.length ? <View>{drafts.map((turn) => <Bubble key={turn.id} turn={turn} draft />)}</View> : undefined} />
     <LatestButton visible={showLatest} label="أحدث ترجمة" onPress={() => { atLatest.current = true; moveToLatest(); }} />
     {!!error && <Text accessibilityLiveRegion="polite" style={styles.error}>{error}</Text>}
-    {storageError && <Pressable onPress={sync}><Text style={styles.error}>تعذّر حفظ المحادثة. أعد المحاولة</Text></Pressable>}
-    <View pointerEvents="box-none" style={styles.floatLayer}>
-      <View pointerEvents="box-none" style={[styles.lubRow, !right && styles.lubLeft]}>
-        {lubOpen && <View style={styles.dialog}>
-          <View style={[styles.tail, right ? styles.tailRight : styles.tailLeft]} />
-          <Pressable accessibilityLabel="إغلاق لُب" onPress={() => { cancelDictation(); setLubOpen(false); }} style={styles.close}><Text style={styles.white}>×</Text></Pressable>
-          {asking ? <ActivityIndicator color={gold} /> : !!latestReply && <ScrollView style={styles.reply}><Text selectable style={[styles.white, styles.rtl]}>{latestReply.content}</Text></ScrollView>}
-          <View style={styles.composer}>
-            <Pressable accessibilityLabel="إرسال سؤال إلى لُب" disabled={asking || dictationState !== 'idle' || !question.trim()} onPress={() => void ask()} style={styles.control}><ConversationIcon name="send" /></Pressable>
-            <TextInput accessibilityLabel="سؤال لُب" placeholder="اكتب سؤالك" placeholderTextColor="#dedede" value={question} onChangeText={setQuestion}
-              editable={dictationState === 'idle' && !asking} multiline style={styles.input} />
-            <Pressable accessibilityLabel={dictationState === 'recording' ? 'تأكيد الإملاء' : 'إملاء سؤال لُب'}
-              disabled={captureBusy || asking || dictationState === 'waiting'}
-              onPress={dictationState === 'recording' ? confirmDictation : () => void startDictation()} style={styles.smallMic}>
-              {dictationState === 'recording' ? <Text style={styles.dark}>✓</Text> : <ConversationIcon name="mic" color={dark} />}
-            </Pressable>
-          </View>
-        </View>}
-        <Animated.View {...pan.panHandlers} style={{ transform: [{ translateX: slide }, { translateY: pulse }] }}>
-          <Pressable accessibilityRole="button" accessibilityLabel="لُب" onPress={() => {
-            if (lubOpen) cancelDictation();
-            setLubOpen(!lubOpen);
-          }} style={({ pressed }) => [styles.avatar, pressed && { opacity: 0.72 }]}>
-            {lubOpen && !asking && !!latestReply && <Text style={styles.stars}>✦✧</Text>}
-            <Image resizeMode="contain" source={require('../assets/lub.png')} style={styles.avatarImage} />
-          </Pressable>
-        </Animated.View>
-      </View>
+    {storageError && <Pressable onPress={() => save(direction)}><Text style={styles.error}>تعذّر حفظ المحادثة. أعد المحاولة</Text></Pressable>}
+    <View pointerEvents="box-none" style={[styles.floatLayer, !right && styles.lubLeft]}>
+      <Animated.View {...pan.panHandlers} style={{ transform: [{ translateX: slide }] }}>
+        <Pressable accessibilityRole="button" accessibilityLabel="لُب" onPress={openAssistant}
+          style={({ pressed }) => [styles.avatar, pressed && { opacity: 0.72 }]}>
+          <Text style={styles.stars}>✦✧</Text>
+          <Image resizeMode="contain" source={require('../assets/lub.png')} style={styles.avatarImage} />
+        </Pressable>
+      </Animated.View>
     </View>
     <View style={styles.micDock}>
-      <Pressable accessibilityRole="button" accessibilityLabel="اضغط باستمرار للترجمة"
-        disabled={dictationState !== 'idle' || captureState === 'finishing'}
-        onPressIn={() => void start()} onPressOut={release}
-        style={({ pressed }) => [styles.mic, pressed && { opacity: 0.75 }, captureState === 'recording' && styles.recording]}>
-        {captureState === 'finishing' ? <ActivityIndicator color={dark} /> : <ConversationIcon name="mic" color={dark} />}
+      <Pressable accessibilityRole="button"
+        accessibilityLabel={phase === 'idle' ? 'بدء تسجيل الترجمة' : 'إيقاف تسجيل الترجمة'}
+        disabled={phase === 'finishing'} onPress={busy ? () => stop() : start}
+        style={({ pressed }) => [styles.mic, pressed && { opacity: 0.75 }]}>
+        {phase === 'finishing' ? <ActivityIndicator color={dark} /> : busy ?
+          <View style={styles.stop} /> : <ConversationIcon name="mic" color={dark} />}
       </Pressable>
     </View>
-  </KeyboardAvoidingView>;
+  </View>;
 }
 
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: dark },
-  header: { flexDirection: 'row', alignItems: 'center', marginHorizontal: 22, paddingVertical: 18 },
-  back: { borderRadius: 22, backgroundColor: '#777', width: 42, height: 42, alignItems: 'center', justifyContent: 'center' },
-  languages: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-evenly' },
+  header: { marginHorizontal: 28, paddingTop: 17, paddingBottom: 8 },
+  back: { borderRadius: 22, backgroundColor: '#777', width: 36, height: 36, alignItems: 'center', justifyContent: 'center' },
+  backText: { color: '#121212', fontSize: 34, lineHeight: 34 },
+  languages: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 17, paddingVertical: 10 },
   headerText: { color: white, fontFamily: 'Cairo_700Bold', fontSize: 17 },
+  arrow: { color: white, fontSize: 25, fontWeight: '700' },
   languageMenu: { flexDirection: 'row', justifyContent: 'space-evenly', backgroundColor: '#4d4949' },
-  list: { paddingTop: 20, paddingHorizontal: 22, paddingBottom: 110 },
-  turn: { backgroundColor: '#574f4f', borderRadius: 19, paddingHorizontal: 12, paddingVertical: 7, minWidth: 126,
+  list: { paddingTop: 17, paddingHorizontal: 16, paddingBottom: 94 },
+  turn: { backgroundColor: '#574f4f', borderRadius: 18, paddingHorizontal: 12, paddingVertical: 10, minWidth: 126,
     maxWidth: '100%', marginBottom: 12 },
   rightTurn: { alignSelf: 'flex-end' }, leftTurn: { alignSelf: 'flex-start' },
-  source: { color: gold, fontFamily: 'Cairo_600SemiBold', fontSize: 19 },
-  translation: { color: white, fontFamily: 'Cairo_600SemiBold', fontSize: 19 },
+  source: { color: white, fontFamily: 'Cairo_600SemiBold', fontSize: 17 },
+  translation: { color: gold, fontFamily: 'Cairo_600SemiBold', fontSize: 17 },
   rtl: { writingDirection: 'rtl', textAlign: 'right' }, ltr: { writingDirection: 'ltr', textAlign: 'left' },
-  line: { height: StyleSheet.hairlineWidth, backgroundColor: '#a19895', marginVertical: 4 },
+  line: { height: StyleSheet.hairlineWidth, backgroundColor: '#a19895', marginVertical: 7 },
   actions: { flexDirection: 'row', justifyContent: 'flex-end', gap: 13, marginTop: 4 },
   symbol: { color: gold, fontSize: 16 },
-  micDock: { alignItems: 'center', paddingBottom: 24, paddingTop: 5 },
-  mic: { width: 56, height: 56, borderRadius: 28, backgroundColor: gold, alignItems: 'center', justifyContent: 'center' },
-  recording: { backgroundColor: '#f28269' }, error: { color: gold, textAlign: 'center', marginHorizontal: 18 },
-  floatLayer: { position: 'absolute', bottom: 93, left: 20, right: 20 },
-  lubRow: { flexDirection: 'row', alignItems: 'flex-end', justifyContent: 'flex-end', gap: 5 },
-  lubLeft: { flexDirection: 'row-reverse' },
-  avatar: { height: 68, width: 72 }, avatarImage: { width: '100%', height: '100%' },
-  stars: { position: 'absolute', zIndex: 1, color: gold, right: -2, top: -4 },
-  dialog: { flexShrink: 1, minWidth: 130, maxWidth: 300, marginBottom: 45,
-    borderRadius: 10, borderWidth: 1, borderColor: '#bababa', backgroundColor: '#777', padding: 6 },
-  tail: { position: 'absolute', width: 9, height: 9, transform: [{ rotate: '45deg' }], bottom: -5, backgroundColor: '#777',
-    borderBottomWidth: 1, borderRightWidth: 1, borderColor: '#bababa' },
-  tailRight: { right: 6 }, tailLeft: { left: 6 },
-  close: { alignSelf: 'flex-start', paddingHorizontal: 5 },
-  white: { color: white, fontFamily: 'Cairo_600SemiBold' },
-  reply: { maxHeight: 145, paddingHorizontal: 3, marginBottom: 4 },
-  composer: { flexDirection: 'row', alignItems: 'center' },
-  control: { padding: 7 }, smallMic: { backgroundColor: gold, borderRadius: 17, minWidth: 32, height: 32,
-    alignItems: 'center', justifyContent: 'center' },
-  input: { minWidth: 75, maxHeight: 70, flex: 1, color: white, textAlign: 'right', paddingHorizontal: 5 },
-  dark: { color: dark },
+  unavailable: { opacity: 0.43 },
+  micDock: { alignItems: 'center', paddingBottom: 26, paddingTop: 8 },
+  mic: { width: 52, height: 52, borderRadius: 26, backgroundColor: gold, alignItems: 'center', justifyContent: 'center' },
+  stop: { width: 17, height: 17, borderRadius: 3, backgroundColor: dark },
+  error: { color: gold, textAlign: 'center', marginHorizontal: 18 },
+  floatLayer: { position: 'absolute', bottom: 86, left: 24, right: 24, alignItems: 'flex-end' },
+  lubLeft: { alignItems: 'flex-start' },
+  avatar: { height: 64, width: 68 }, avatarImage: { width: '100%', height: '100%' },
+  stars: { position: 'absolute', zIndex: 1, color: gold, right: -2, top: -2 },
+  control: { padding: 7 },
 });
