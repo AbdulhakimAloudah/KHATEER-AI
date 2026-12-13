@@ -12,6 +12,7 @@ import type { LiveUtterance } from './qwenLiveTranslation';
 import type { useQwenSpeech } from './qwenSpeech';
 import { updateSession } from './repository';
 import type { KhateerMessage, KhateerSegment, KhateerSession } from './repository';
+import { useDirectAudio } from './useDirectAudio';
 
 export type DirectConversation = { session: KhateerSession; segments: KhateerSegment[]; messages: KhateerMessage[] };
 export type OpenDirectAssistant = {
@@ -40,7 +41,9 @@ const white = '#faf7f2';
 const dark = '#323232';
 const errorText = (error: unknown) => error instanceof Error ? error.message : 'تعذّر الاتصال. حاول مجددًا.';
 
-const Bubble = memo(function Bubble({ turn, draft = false, hint = false }: { turn: DirectTurn; draft?: boolean; hint?: boolean }) {
+const Bubble = memo(function Bubble({ turn, draft = false, hint = false, canReplay, playing, replay }: {
+  turn: DirectTurn; draft?: boolean; hint?: boolean; canReplay?: boolean; playing?: boolean; replay?: (id: string) => void;
+}) {
   return <View style={[styles.turn, turn.target === 'zh-CN' ? styles.rightTurn : styles.leftTurn]}>
     <Text selectable={!hint} style={[styles.source, (turn.sourceAutomatic ? /\p{Script=Arabic}/u.test(turn.text) : turn.source === 'ar-SA') ? styles.rtl : styles.ltr]}>{turn.text}</Text>
     {!!turn.translation && <>
@@ -49,15 +52,16 @@ const Bubble = memo(function Bubble({ turn, draft = false, hint = false }: { tur
       {!draft && !hint && <View style={styles.actions}>
         <Pressable accessibilityRole="button" accessibilityLabel="نسخ الترجمة" hitSlop={5}
           onPress={() => void setStringAsync(turn.translation)}><Text style={styles.symbol}>▤</Text></Pressable>
-        <View accessible accessibilityLabel="صوت الترجمة غير متاح" accessibilityState={{ disabled: true }}>
-          <Text style={[styles.symbol, styles.unavailable]}>◖))</Text>
-        </View>
+        <Pressable accessibilityRole="button" hitSlop={8} disabled={!canReplay}
+          accessibilityLabel={playing ? 'إيقاف صوت الترجمة' : canReplay ? 'إعادة سماع الترجمة' : 'صوت الترجمة غير متاح'}
+          onPress={() => replay?.(turn.id)}>
+          <Text style={[styles.symbol, !canReplay && styles.unavailable]}>{playing ? '■' : '◖))'}</Text>
+        </Pressable>
       </View>}
     </>}
   </View>;
 });
 
-const renderTurn = ({ item }: { item: DirectTurn }) => <Bubble turn={item} />;
 const directionOf = (session: KhateerSession): LiveDirection => session.source_language === 'zh-CN'
   ? { source: 'zh-CN', target: 'ar-SA' } : { source: 'ar-SA', target: 'zh-CN' };
 
@@ -72,6 +76,7 @@ export function DirectTranslationScreen({ initial, qwen, owner, newId, canSave, 
   const [right, setRight] = useState(true);
   const [languageMenu, setLanguageMenu] = useState(false);
   const [showLatest, setShowLatest] = useState(false);
+  const audio = useDirectAudio();
   const active = useRef<Capture | null>(null);
   const mounted = useRef(true);
   const session = useRef(initial?.session ?? null);
@@ -139,7 +144,8 @@ export function DirectTranslationScreen({ initial, qwen, owner, newId, canSave, 
     setPhase('idle');
     setDrafts([]);
     if (failure) setError(failure.replace(' أو اختر محرك الهاتف من الإعدادات', '').replace(' يمكنك استخدام محرك الهاتف مؤقتًا.', ''));
-    capture.afterStop?.();
+    if (capture.afterStop) capture.afterStop();
+    else audio.recordingEnded();
   }
 
   function start() {
@@ -147,11 +153,15 @@ export function DirectTranslationScreen({ initial, qwen, owner, newId, canSave, 
     setError('');
     setLanguageMenu(false);
     setPhase('starting');
+    audio.pauseForRecording();
     const capture: Capture = { direction, stopping: false, order: new Map() };
     active.current = capture;
     void qwen.start({
       type: 'translate', target: direction.target, speakerOffset: 0, newId, finalSourceOnlyOnFlush: true,
       onUtterance: (turn, final) => onUtterance(capture, turn, final),
+      onAudio: (turnId, chunks) => {
+        if (mounted.current && active.current === capture) audio.add(turnId, chunks);
+      },
     }, {
       onStart: () => { if (active.current === capture && !capture.stopping) setPhase('recording'); },
       onPartial: () => {}, onFinal: () => {}, onEnd: (failure) => finish(capture, failure),
@@ -213,6 +223,10 @@ export function DirectTranslationScreen({ initial, qwen, owner, newId, canSave, 
 
   const moveToLatest = useCallback(() => list.current?.scrollToEnd({ animated: false }), []);
   const busy = phase !== 'idle';
+  const renderTurn = useCallback(({ item }: { item: DirectTurn }) =>
+    <Bubble turn={item} canReplay={!busy && audio.available.has(item.id)}
+      playing={audio.playing === item.id} replay={audio.replay} />,
+  [busy, audio.available, audio.playing, audio.replay]);
   const hint: DirectTurn = {
     id: 'hint', createdAt: '', source: 'ar-SA', target: 'zh-CN',
     text: 'اضغط على الزر في الأسفل لبدء الترجمة', translation: '点击下方按钮开始翻译',
@@ -249,6 +263,7 @@ export function DirectTranslationScreen({ initial, qwen, owner, newId, canSave, 
       ListFooterComponent={drafts.length ? <View>{drafts.map((turn) => <Bubble key={turn.id} turn={turn} draft />)}</View> : undefined} />
     <LatestButton visible={showLatest} label="أحدث ترجمة" onPress={() => { atLatest.current = true; moveToLatest(); }} />
     {!!error && <Text accessibilityLiveRegion="polite" style={styles.error}>{error}</Text>}
+    {!error && audio.failed && <Text accessibilityLiveRegion="polite" style={styles.error}>تعذّر تشغيل صوت الترجمة.</Text>}
     {storageError && <Pressable onPress={() => save(direction)}><Text style={styles.error}>تعذّر حفظ المحادثة. أعد المحاولة</Text></Pressable>}
     <View pointerEvents="box-none" style={[styles.floatLayer, !right && styles.lubLeft]}>
       <Animated.View {...pan.panHandlers} style={{ transform: [{ translateX: slide }] }}>

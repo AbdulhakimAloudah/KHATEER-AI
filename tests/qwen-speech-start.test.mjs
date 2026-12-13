@@ -80,12 +80,13 @@ function fixture({ preload = false, authenticate = async () => ({ access_token: 
   };
 }
 
-test('preflight removes the permission round trip and captures PCM while authentication is pending', async () => {
+for (const [name, mode] of [['ASR', asr], ['LiveTranslate', { ...live, onAudio() {} }]]) {
+test(name + ' starts PCM before authentication with the preflight permission', async () => {
   let authorize;
   const auth = new Promise((resolve) => { authorize = resolve; });
   const f = fixture({ preload: true, authenticate: () => auth });
   await tick();
-  const start = f.start(live);
+  const start = f.start(mode);
   assert.equal(f.nativeStarts, 1);
   await start;
   const first = f.buffer(150);
@@ -99,6 +100,18 @@ test('preflight removes the permission round trip and captures PCM while authent
   f.changeAppState('active');
   await tick();
   assert.equal(f.permissionChecks, 2);
+});
+}
+
+test('only direct playback requests audio output from the relay', async () => {
+  for (const wantAudio of [false, true]) {
+    const f = fixture();
+    await f.start(wantAudio ? { ...live, onAudio() {} } : live);
+    const [socket] = f.sockets;
+    socket.emit('session.created');
+    assert.equal(socket.events[0].type, 'khateer.configure');
+    assert.equal(socket.events[0].audio_output, wantAudio ? true : undefined);
+  }
 });
 
 for (const [name, mode] of [['ASR', asr], ['LiveTranslate', live]]) {

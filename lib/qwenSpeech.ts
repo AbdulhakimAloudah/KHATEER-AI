@@ -8,7 +8,7 @@ import { createQwenAudioQueue } from './qwenAudioQueue';
 
 export type QwenMode = { type: 'asr'; language: 'ar-SA' | 'zh-CN' } |
   { type: 'translate'; target: 'ar-SA' | 'zh-CN'; onUtterance: (turn: LiveUtterance, final: boolean) => void; newId: () => string; speakerOffset: number;
-    finalSourceOnlyOnFlush?: boolean };
+    finalSourceOnlyOnFlush?: boolean; onAudio?: (turnId: string, chunks: string[]) => void };
 
 const sampleRate = 16000;
 let eventSequence = 0;
@@ -189,7 +189,7 @@ export function useQwenSpeech() {
           run.translation = createLiveTranslation(mode.onUtterance, (id) => {
             if (!speakers.has(id)) speakers.set(id, ++speakerCount);
             return speakers.get(id)!;
-          }, mode.newId, mode.finalSourceOnlyOnFlush);
+          }, mode.newId, mode.finalSourceOnlyOnFlush, mode.onAudio);
         }
         socket.onopen = () => {
           if (mode.type === 'translate') return;
@@ -212,7 +212,9 @@ export function useQwenSpeech() {
             }
             switch (event.type) {
               case 'session.created':
-                if (mode.type === 'translate') socket.send(frame('khateer.configure', { target: mode.target }));
+                if (mode.type === 'translate') socket.send(frame('khateer.configure', {
+                  target: mode.target, ...(mode.onAudio ? { audio_output: true } : {}),
+                }));
                 break;
               case 'session.updated':
                 if (run.ready) break;

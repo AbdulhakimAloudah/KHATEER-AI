@@ -96,7 +96,7 @@ Deno.serve(async (request) => {
           event_id: event.event_id,
           session: {
             input_modalities: ["audio"],
-            output_modalities: ["text"],
+            output_modalities: event.audio_output === true ? ["text", "audio"] : ["text"],
             audio: { input: { format: { type: "pcm", sample_rate: 16000 }, turn_detection: { type: "speaker_detection" } } },
             translation: { language: targets[event.target as keyof typeof targets] },
           },
