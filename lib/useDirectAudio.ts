@@ -43,7 +43,7 @@ export function useDirectAudio() {
       dispose = () => {
         clearTimeout(timeout);
         subscription?.remove();
-        try { player.remove(); } catch { /* The player may already be released. */ }
+        player.release();
       };
       playback.current = { id, dispose };
       const finish = (failure: boolean) => {

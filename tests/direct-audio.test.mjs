@@ -23,7 +23,7 @@ test('plays queued translations after releasing the microphone and replays the c
           return { remove() {} };
         },
         play: () => events.push(['play', uri]),
-        remove: () => events.push(['stop', uri]),
+        release: () => events.push(['release', uri]),
       }),
     },
     'expo-file-system': {
@@ -61,12 +61,12 @@ test('plays queued translations after releasing the microphone and replays the c
   assert.deepEqual(events, [['play', 'livetranslate-first.wav']]);
   assert.deepEqual([...files.get('livetranslate-first.wav').subarray(44)], [1, 2]);
   finish();
-  assert.deepEqual(events.slice(-2), [['stop', 'livetranslate-first.wav'], ['play', 'livetranslate-second.wav']]);
+  assert.deepEqual(events.slice(-2), [['release', 'livetranslate-first.wav'], ['play', 'livetranslate-second.wav']]);
   finish();
   audio.replay('first');
   assert.deepEqual(events.at(-1), ['play', 'livetranslate-first.wav']);
   audio.pauseForRecording();
-  assert.deepEqual(events.at(-1), ['stop', 'livetranslate-first.wav']);
+  assert.deepEqual(events.at(-1), ['release', 'livetranslate-first.wav']);
   cleanup();
   assert.equal(files.size, 0);
 });

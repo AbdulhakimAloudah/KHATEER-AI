@@ -32,7 +32,7 @@
     },
     "android": {
       "package": "com.khateerai.app",
-      "versionCode": 20,
+      "versionCode": 21,
       "adaptiveIcon": {
         "foregroundImage": "./assets/khateer-icon.png",
         "backgroundColor": "#292a2a"
