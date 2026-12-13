@@ -63,6 +63,7 @@ type Run = {
 export function useQwenSpeech() {
   const active = useRef<Run | null>(null);
   const nativeStart = useRef<Promise<void> | null>(null);
+  const permissionGranted = useRef(false);
   const dictation = useRef<{ audio: ReturnType<typeof createDictationAudio>; standalone: boolean } | null>(null);
   const { stream } = useAudioStream({
     sampleRate,
@@ -128,10 +129,26 @@ export function useQwenSpeech() {
   }
 
   useEffect(() => {
+    let revision = 0;
+    function refreshPermission() {
+      const current = ++revision;
+      void getRecordingPermissionsAsync().then(({ granted }) => {
+        if (current === revision) permissionGranted.current = granted;
+      }).catch(() => {});
+    }
+    refreshPermission();
     const subscription = AppState.addEventListener('change', (state) => {
-      if (state === 'background' && active.current?.capturing) end(active.current);
+      if (state === 'background') {
+        revision++;
+        permissionGranted.current = false;
+        if (active.current?.capturing) end(active.current);
+      } else if (state === 'active') {
+        refreshPermission();
+      }
     });
     return () => {
+      revision++;
+      permissionGranted.current = false;
       subscription.remove();
       finishDictation(true);
       const run = active.current;
@@ -262,11 +279,15 @@ export function useQwenSpeech() {
     }
 
     try {
-      const currentPermission = await getRecordingPermissionsAsync();
-      if (active.current !== run) return;
-      const permission = currentPermission.granted ? currentPermission : await requestRecordingPermissionsAsync();
-      if (active.current !== run) return;
-      if (!permission.granted) { end(run, 'يلزم السماح باستخدام الميكروفون.'); return; }
+      if (!permissionGranted.current) {
+        const currentPermission = await getRecordingPermissionsAsync();
+        if (active.current !== run) return;
+        const permission = currentPermission.granted ? currentPermission : await requestRecordingPermissionsAsync();
+        if (active.current !== run) return;
+        if (!permission.granted) { end(run, 'يلزم السماح باستخدام الميكروفون.'); return; }
+        permissionGranted.current = true;
+      }
+      // Expo Audio checks permission again natively before starting the stream.
       run.capturing = true;
       const microphone = startCapture(() => active.current === run && !run.stopping);
       void connect();
@@ -275,6 +296,7 @@ export function useQwenSpeech() {
       run.recording = true;
       callbacks.onStart();
     } catch {
+      permissionGranted.current = false;
       end(run, 'تعذّر تشغيل الميكروفون.');
     }
   }

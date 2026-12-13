@@ -14,12 +14,14 @@ const tick = () => new Promise((resolve) => setImmediate(resolve));
 const asr = { type: 'asr', language: 'ar-SA' };
 const live = { type: 'translate', target: 'ar-SA', onUtterance() {}, newId: () => 'turn', speakerOffset: 0 };
 
-function fixture() {
+function fixture({ preload = false, authenticate = async () => ({ access_token: 'test' }) } = {}) {
   const sockets = [];
   const timers = new Set();
   const callbacks = [];
   let nativeStarts = 0;
   let nativeStops = 0;
+  let permissionChecks = 0;
+  let changeAppState;
   let receiveBuffer;
   class Socket {
     static OPEN = 1;
@@ -37,15 +39,18 @@ function fixture() {
   }
   const modules = {
     'expo-audio': {
-      getRecordingPermissionsAsync: async () => ({ granted: true }),
+      getRecordingPermissionsAsync: async () => { permissionChecks++; return { granted: true }; },
       useAudioStream: ({ onBuffer }) => {
         receiveBuffer = onBuffer;
         return { stream: { start: async () => { nativeStarts++; }, stop: () => { nativeStops++; } } };
       },
     },
-    react: { useEffect() {}, useRef: (current) => ({ current }) },
-    'react-native': { AppState: {} },
-    './cloud': { ensureSupabaseSession: async () => ({ access_token: 'test' }) },
+    react: { useEffect: (mount) => { if (preload) mount(); }, useRef: (current) => ({ current }) },
+    'react-native': { AppState: { addEventListener: (_event, callback) => {
+      changeAppState = callback;
+      return { remove() {} };
+    } } },
+    './cloud': { ensureSupabaseSession: authenticate },
     './dictationAudio': dictationAudio,
     './qwenAudioQueue': { createQwenAudioQueue },
     './qwenLiveTranslation': { createLiveTranslation: () => ({ flush() {}, handle() {} }) },
@@ -61,6 +66,8 @@ function fixture() {
     sockets, timers, callbacks, speech,
     get nativeStarts() { return nativeStarts; },
     get nativeStops() { return nativeStops; },
+    get permissionChecks() { return permissionChecks; },
+    changeAppState: (next) => changeAppState?.(next),
     start: (mode) => speech.start(mode, {
       onStart: () => callbacks.push('recording'),
       onEnd: (error) => callbacks.push(error || 'ended'),
@@ -72,6 +79,27 @@ function fixture() {
     },
   };
 }
+
+test('preflight removes the permission round trip and captures PCM while authentication is pending', async () => {
+  let authorize;
+  const auth = new Promise((resolve) => { authorize = resolve; });
+  const f = fixture({ preload: true, authenticate: () => auth });
+  await tick();
+  const start = f.start(live);
+  assert.equal(f.nativeStarts, 1);
+  await start;
+  const first = f.buffer(150);
+  assert.equal(f.permissionChecks, 1);
+  assert.equal(f.sockets.length, 0);
+  authorize({ access_token: 'test' });
+  await tick();
+  f.sockets[0].emit('session.updated');
+  assert.deepEqual(f.sockets[0].audio(), [first]);
+  f.changeAppState('background');
+  f.changeAppState('active');
+  await tick();
+  assert.equal(f.permissionChecks, 2);
+});
 
 for (const [name, mode] of [['ASR', asr], ['LiveTranslate', live]]) {
   test(name + ' starts capture before WebSocket readiness and preserves initial and live frames', async () => {
